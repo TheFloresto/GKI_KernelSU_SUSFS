@@ -1419,7 +1419,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          mapfile -t RELEASE_TAGS < <(gh api --paginate "repos/NerestKernels/GKI_KernelSU_SUSFS/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^r[0-9]+          LATEST_REV=0
+          mapfile -t RELEASE_TAGS < <(gh api --paginate "repos/NerestKernels/GKI_KernelSU_SUSFS/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^r[0-9]+$' || true)
           for TAG in "${RELEASE_TAGS[@]}"; do
             REV="${TAG#r}"
             if [[ "$REV" =~ ^[0-9]+$ && "$REV" -gt "$LATEST_REV" ]]; then
