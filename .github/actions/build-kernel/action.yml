@@ -75,13 +75,13 @@ runs:
         # LLVM may lower the CIFS wide-string loop to wcslen(). Older 5.15
         # trees do not provide that symbol, so add the upstream-compatible
         # implementation only when it is absent.
-        if "5.15" in ( __import__("os").environ.get("KERNEL_VERSION", "") ):
+        if "5.15" in __import__("os").environ.get("KERNEL_VERSION", ""):
             string_c = common / "lib/string.c"
             if not string_c.is_file():
                 raise SystemExit("::error::common/lib/string.c was not found")
             source = string_c.read_text()
             if "size_t wcslen(const wchar_t *s)" not in source:
-                marker = "EXPORT_SYMBOL(strnlen);"
+                marker = "EXPORT_SYMBOL(strnlen);\\n#endif"
                 if marker not in source:
                     raise SystemExit("::error::Could not find strnlen export insertion point in common/lib/string.c")
                 if "#include <linux/nls.h>" not in source:
