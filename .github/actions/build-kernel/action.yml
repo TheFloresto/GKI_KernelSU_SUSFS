@@ -134,8 +134,8 @@ runs:
         export OBJDUMP="$GREENFORCE_CLANG_BIN/llvm-objdump"
         export STRIP="$GREENFORCE_CLANG_BIN/llvm-strip"
 
-        echo "Compiler: $(" $GREENFORCE_CLANG_BIN/clang" --version | head -n 1)"
-        echo "Linker: $(" $GREENFORCE_CLANG_BIN/ld.lld" --version)"
+        echo "Compiler: $("$GREENFORCE_CLANG_BIN/clang" --version | head -n 1)"
+        echo "Linker: $("$GREENFORCE_CLANG_BIN/ld.lld" --version)"
 
         MAKE_JOBS="$(nproc --all)"
         OUT_DIR="/home/runner/out"
