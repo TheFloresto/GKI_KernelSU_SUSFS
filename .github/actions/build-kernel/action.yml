@@ -81,7 +81,7 @@ runs:
                 raise SystemExit("::error::common/lib/string.c was not found")
             source = string_c.read_text()
             if "size_t wcslen(const wchar_t *s)" not in source:
-                marker = "EXPORT_SYMBOL(strnlen);\\n#endif"
+                marker = "EXPORT_SYMBOL(strnlen);\n#endif"
                 if marker not in source:
                     raise SystemExit("::error::Could not find strnlen export insertion point in common/lib/string.c")
                 if "#include <linux/nls.h>" not in source:
