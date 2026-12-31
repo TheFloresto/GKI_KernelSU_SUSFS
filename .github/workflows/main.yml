@@ -1420,6 +1420,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           mapfile -t RELEASE_TAGS < <(gh api --paginate "repos/NerestKernels/GKI_KernelSU_SUSFS/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^r[0-9]+$' || true)
+          LATEST_REV=0
           for TAG in "${RELEASE_TAGS[@]}"; do
             REV="${TAG#r}"
             if [[ "$REV" =~ ^[0-9]+$ && "$REV" -gt "$LATEST_REV" ]]; then
@@ -2147,4 +2148,3 @@ jobs:
           path: release_body.md
           retention-days: 7
           if-no-files-found: warn
-
