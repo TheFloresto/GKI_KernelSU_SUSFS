@@ -1417,7 +1417,7 @@ jobs:
         id: tag
         if: inputs.release_type != 'CI'
         env:
-          GH_TOKEN: ${{ secrets.PAT_TROP }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           mapfile -t RELEASE_TAGS < <(gh api --paginate "repos/NerestKernels/GKI_KernelSU_SUSFS/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^r[0-9]+
 
@@ -1654,7 +1654,7 @@ jobs:
 
       - name: Create Release
         env:
-          GH_TOKEN: ${{ secrets.PAT_TROP }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           GH_REPO: NerestKernels/GKI_KernelSU_SUSFS
           TAG_NAME: ${{ steps.tag.outputs.new_tag }}
           RELEASE_TITLE: ${{ steps.release_meta.outputs.release_title }}
