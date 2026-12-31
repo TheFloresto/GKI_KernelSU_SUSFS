@@ -1,0 +1,207 @@
+name: 'Build Kernel'
+description: 'Builds GKI kernels with GreenForce Clang using direct Kbuild'
+
+inputs:
+  version:
+    description: 'Kernel config version (e.g., android14-6.1)'
+    required: true
+  page_size:
+    description: 'ARM64 page size: 4k (default, unchanged behaviour) or 16k'
+    required: false
+    type: string
+    default: '4k'
+  allow_version_mismatch:
+    description: 'Whether to force-load version-mismatched modules'
+    required: false
+    type: boolean
+    default: false
+
+runs:
+  using: composite
+  steps:
+    - name: Install GreenForce Clang
+      shell: bash
+      env:
+        GREENFORCE_DIR: ${{ github.workspace }}/toolchains
+      run: |
+        set -euo pipefail
+        mkdir -p "$GREENFORCE_DIR"
+        cd "$GREENFORCE_DIR"
+
+        curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
+          https://raw.githubusercontent.com/greenforce-project/greenforce_clang/main/get_clang.sh \
+          --output get_clang.sh
+        chmod +x get_clang.sh
+        ./get_clang.sh
+
+        GREENFORCE_CLANG_BIN="$GREENFORCE_DIR/greenforce-clang/bin"
+        test -x "$GREENFORCE_CLANG_BIN/clang"
+        test -x "$GREENFORCE_CLANG_BIN/ld.lld"
+        echo "$GREENFORCE_CLANG_BIN" >> "$GITHUB_PATH"
+        echo "GREENFORCE_CLANG_BIN=$GREENFORCE_CLANG_BIN" >> "$GITHUB_ENV"
+
+        "$GREENFORCE_CLANG_BIN/clang" --version | head -n 1
+
+    - name: Build GKI kernel with GreenForce LLVM
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel
+      run: |
+        set -euo pipefail
+
+        test -x "$GREENFORCE_CLANG_BIN/clang"
+        test -x "$GREENFORCE_CLANG_BIN/ld.lld"
+        test -f common/Makefile
+        test -f common/arch/arm64/configs/gki_defconfig || {
+          echo "::error title=missing GKI defconfig::common/arch/arm64/configs/gki_defconfig was not found"
+          exit 1
+        }
+
+        export PATH="$GREENFORCE_CLANG_BIN:$PATH"
+        export ARCH=arm64 SUBARCH=arm64
+        export LLVM=1 LLVM_IAS=1
+        export CROSS_COMPILE=aarch64-linux-gnu-
+        export CROSS_COMPILE_COMPAT=aarch64-linux-gnu-
+        export CC="ccache $GREENFORCE_CLANG_BIN/clang"
+        export HOSTCC="ccache $GREENFORCE_CLANG_BIN/clang"
+        export LD="$GREENFORCE_CLANG_BIN/ld.lld"
+        export HOSTLD="$GREENFORCE_CLANG_BIN/ld.lld"
+        export AR="$GREENFORCE_CLANG_BIN/llvm-ar"
+        export NM="$GREENFORCE_CLANG_BIN/llvm-nm"
+        export OBJCOPY="$GREENFORCE_CLANG_BIN/llvm-objcopy"
+        export OBJDUMP="$GREENFORCE_CLANG_BIN/llvm-objdump"
+        export STRIP="$GREENFORCE_CLANG_BIN/llvm-strip"
+
+        echo "Compiler: $("$GREENFORCE_CLANG_BIN/clang" --version | head -n 1)"
+        echo "Linker: $("$GREENFORCE_CLANG_BIN/ld.lld" --version)"
+
+        MAKE_JOBS="$(nproc --all)"
+        OUT_DIR="/home/runner/out"
+        OUT="$OUT_DIR/common"
+        mkdir -p "$OUT"
+
+        MAKE_FLAGS=(
+          LLVM=1 LLVM_IAS=1
+          LD="$LD" HOSTLD="$HOSTLD"
+          AR="$AR" NM="$NM"
+          OBJCOPY="$OBJCOPY" OBJDUMP="$OBJDUMP" STRIP="$STRIP"
+          CC="$CC" HOSTCC="$HOSTCC"
+          KCFLAGS="-Wno-default-const-init-field-unsafe -Wno-default-const-init-var-unsafe -Wno-unsequenced-volatile"
+          O="$OUT"
+        )
+
+        # Generate base GKI configuration.
+        make -C common -j"$MAKE_JOBS" "${MAKE_FLAGS[@]}" gki_defconfig
+
+        CONFIG="$OUT/.config"
+        test -s "$CONFIG"
+
+        # Merge custom kernel configuration.
+        FRAGMENT="common/wild_defconfig.fragment"
+        if [ -s "$FRAGMENT" ]; then
+          common/scripts/kconfig/merge_config.sh -m -O "$OUT" "$CONFIG" "$FRAGMENT"
+        else
+          echo "::error title=missing wild fragment::$FRAGMENT not found or empty"
+          exit 1
+        fi
+
+        # Configure ARM64 page size.
+        case "${{ inputs.page_size }}" in
+          4k)
+            common/scripts/config --file "$CONFIG" \
+              --enable ARM64_4K_PAGES \
+              --disable ARM64_16K_PAGES
+            ;;
+          16k)
+            common/scripts/config --file "$CONFIG" \
+              --enable ARM64_16K_PAGES \
+              --disable ARM64_4K_PAGES
+            ;;
+          *)
+            echo "::error title=invalid page size::Unsupported page_size=${{ inputs.page_size }} (expected 4k or 16k)"
+            exit 1
+            ;;
+        esac
+
+        # Configure kernel performance optimization.
+        common/scripts/config --file "$CONFIG" \
+          --enable CC_OPTIMIZE_FOR_PERFORMANCE \
+
+        # Enable Clang ThinLTO.
+        common/scripts/config --file "$CONFIG" \
+          --enable LTO_CLANG \
+          --disable LTO_CLANG_NONE \
+          --enable LTO_CLANG_THIN \
+          --disable LTO_CLANG_FULL
+
+        # Resolve final Kconfig configuration.
+        make -C common -j"$MAKE_JOBS" "${MAKE_FLAGS[@]}" olddefconfig
+
+        # Verify optimization configuration.
+        grep -qx 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y' "$CONFIG"
+        
+        # Verify ThinLTO configuration.
+        grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$CONFIG"
+        grep -qx '# CONFIG_LTO_CLANG_FULL is not set' "$CONFIG"
+
+        # Verify ARM64 page size.
+        if [ "${{ inputs.page_size }}" = "16k" ]; then
+          grep -qx 'CONFIG_ARM64_16K_PAGES=y' "$CONFIG"
+          grep -qx '# CONFIG_ARM64_4K_PAGES is not set' "$CONFIG"
+        else
+          grep -qx 'CONFIG_ARM64_4K_PAGES=y' "$CONFIG"
+          grep -qx '# CONFIG_ARM64_16K_PAGES is not set' "$CONFIG"
+        fi
+
+        echo "Verified kernel configuration:"
+        grep -E 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE|CONFIG_LTO_CLANG|CONFIG_ARM64_(4K|16K)_PAGES' "$CONFIG"
+
+        # Verify merged fragment configuration.
+        python3 "${{ github.workspace }}/.github/scripts/verify_fragment.py" \
+          "$FRAGMENT" --config "$CONFIG"
+
+        # Build kernel Image and modules.
+        echo "Building Image and modules with GreenForce Clang (jobs=$MAKE_JOBS)"
+        set -o pipefail
+        make -C common -j"$MAKE_JOBS" "${MAKE_FLAGS[@]}" Image modules 2>&1 | tee build.log
+
+        # Verify generated kernel image.
+        test -s "$CONFIG"
+        if [ ! -s "$OUT/arch/arm64/boot/Image" ]; then
+          tail -n 100 build.log || true
+          echo "::error title=missing kernel image::Kernel Image was not produced"
+          exit 1
+        fi
+
+        # Copy kernel image to AnyKernel3.
+        mkdir -p "${{ github.workspace }}/AnyKernel3"
+        cp "$OUT/arch/arm64/boot/Image" "${{ github.workspace }}/AnyKernel3/Image"
+
+        echo "Post-build ccache statistics:"
+        ccache -s
+
+    - name: Verify generated configuration
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel
+      run: |
+        set -euo pipefail
+
+        CONFIG_FILE="/home/runner/out/common/.config"
+        test -s "$CONFIG_FILE"
+
+        # Verify ThinLTO.
+        grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$CONFIG_FILE"
+        grep -qx '# CONFIG_LTO_CLANG_FULL is not set' "$CONFIG_FILE"
+
+        # Verify performance optimization.
+        grep -qx 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y' "$CONFIG_FILE"
+
+        # Verify ARM64 page size.
+        if [ "${{ inputs.page_size }}" = "16k" ]; then
+          grep -qx 'CONFIG_ARM64_16K_PAGES=y' "$CONFIG_FILE"
+          grep -qx '# CONFIG_ARM64_4K_PAGES is not set' "$CONFIG_FILE"
+        else
+          grep -qx 'CONFIG_ARM64_4K_PAGES=y' "$CONFIG_FILE"
+          grep -qx '# CONFIG_ARM64_16K_PAGES is not set' "$CONFIG_FILE"
+        fi
+
+        echo "All kernel configuration checks passed."

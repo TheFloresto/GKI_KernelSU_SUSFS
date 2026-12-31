@@ -1,0 +1,187 @@
+name: Fetch Root Managers
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_flavor:
+        description: "Root flavor to fetch managers for"
+        type: choice
+        options:
+          - All
+          - KernelSU-Next
+          - KernelSU
+          - BakaSU
+          - SukiSU-Ultra
+          - KowSU
+          - FinaSU
+          - No Root
+        default: All
+      kernelsu_next_commit:
+        description: "Pin KernelSU-Next manager to this commit (40-char SHA, empty = latest dev tip)"
+        required: false
+        type: string
+        default: ""
+      kernelsu_commit:
+        description: "Pin KernelSU manager to this commit (40-char SHA, empty = latest main tip)"
+        required: false
+        type: string
+        default: ""
+      bakasu_commit:
+        description: "Pin BakaSU manager to this commit (40-char SHA, empty = latest main tip)"
+        required: false
+        type: string
+        default: ""
+      sukisu_ultra_commit:
+        description: "Pin SukiSU-Ultra manager to this commit (40-char SHA, empty = latest main tip)"
+        required: false
+        type: string
+        default: ""
+      finasu_commit:
+        description: "Pin FinaSU manager to this commit (40-char SHA, empty = latest master tip)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      root_flavor:
+        description: "Root flavor to fetch managers for"
+        required: false
+        type: string
+        default: All
+      kernelsu_next_commit:
+        description: "Pin KernelSU-Next manager commit"
+        required: false
+        type: string
+        default: ""
+      kernelsu_commit:
+        description: "Pin KernelSU manager commit"
+        required: false
+        type: string
+        default: ""
+      bakasu_commit:
+        description: "Pin BakaSU manager commit"
+        required: false
+        type: string
+        default: ""
+      sukisu_ultra_commit:
+        description: "Pin SukiSU-Ultra manager commit"
+        required: false
+        type: string
+        default: ""
+      finasu_commit:
+        description: "Pin FinaSU manager commit"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  # ── path A: fetch prebuilt manager APKs from upstream CI (default) ──
+  resolve-managers:
+    runs-on: ubuntu-latest
+    outputs:
+      manager_list: ${{ steps.manager.outputs.manager_list }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve manager builds for selected root flavor(s)
+        id: manager
+        # Shared implementation with main.yml: .github/actions/resolve-managers.
+        # Explicit commit inputs stay strict (no fallback to a different commit).
+        uses: ./.github/actions/resolve-managers
+        with:
+          root_flavor: ${{ inputs.root_flavor }}
+          all_flavors: next,kernelsu,bakasu
+          allow_fallback: 'false'
+          next_commit: ${{ inputs.kernelsu_next_commit }}
+          kernelsu_commit: ${{ inputs.kernelsu_commit }}
+          bakasu_commit: ${{ inputs.bakasu_commit }}
+          sukisu_ultra_commit: ${{ inputs.sukisu_ultra_commit }}
+          finasu_commit: ${{ inputs.finasu_commit }}
+
+  list-manager-apks:
+    needs: resolve-managers
+    if: ${{ needs.resolve-managers.outputs.manager_list != '' && needs.resolve-managers.outputs.manager_list != '[]' }}
+    runs-on: ubuntu-latest
+    outputs:
+      apk_list: ${{ steps.scan.outputs.apk_list }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download and scan all manager APKs
+        id: scan
+        uses: ./.github/actions/list-manager-apks
+        with:
+          manager_list: ${{ needs.resolve-managers.outputs.manager_list }}
+
+      - name: Upload all manager APKs as one cross-blob
+        uses: actions/upload-artifact@v7
+        with:
+          name: manager-apks
+          path: manager_apks/
+          if-no-files-found: ignore
+
+  # Publish each fetched manager APK as its own artifact. Skipped when
+  # apk_list is empty to avoid "Matrix vector item does not contain any values".
+  publish-manager-artifacts:
+    needs:
+      - list-manager-apks
+    if: ${{ needs.list-manager-apks.outputs.apk_list != '' && needs.list-manager-apks.outputs.apk_list != '[]' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJson(needs.list-manager-apks.outputs.apk_list) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download manager cross-blob
+        uses: actions/download-artifact@v7
+        with:
+          name: manager-apks
+          path: manager_apks
+          merge-multiple: true
+
+      - name: Upload ${{ matrix.item.apk }} as its own artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.item.apk }}
+          path: manager_apks/${{ matrix.item.apk }}
+          if-no-files-found: error
+
+  notes-preview:
+    if: always()
+    needs:
+      [
+        resolve-managers,
+        list-manager-apks,
+        publish-manager-artifacts,
+      ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Render release notes preview
+        # Renderer lives in .github/scripts (extracted out of this workflow).
+        uses: ./.github/actions/release-notes-preview
+        with:
+          mode: managers
+        env:
+          ROOT_FLAVOR: ${{ inputs.root_flavor }}
+          NEXT_COMMIT: ${{ inputs.kernelsu_next_commit }}
+          KSU_COMMIT: ${{ inputs.kernelsu_commit }}
+          BAKASU_COMMIT: ${{ inputs.bakasu_commit }}
+          SUKISU_ULTRA_COMMIT: ${{ inputs.sukisu_ultra_commit }}
+          FINASU_COMMIT: ${{ inputs.finasu_commit }}
+          MANAGER_LIST_FETCH: ${{ needs.resolve-managers.outputs.manager_list }}
+
+      - name: Upload release notes preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes-preview
+          path: release_body.md
+          retention-days: 7
+          if-no-files-found: ignore

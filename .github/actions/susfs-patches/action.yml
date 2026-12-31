@@ -1,0 +1,246 @@
+name: 'Apply SUSFS Patches'
+description: 'Copy base SUSFS patches and apply version-specific pre-patch fixes'
+inputs:
+  version:
+    description: 'Kernel config version (e.g., android15-6.6)'
+    required: true
+  sublevel:
+    description: 'Kernel sublevel'
+    required: true
+  ack_release_month:
+    description: 'ACK release month (e.g., 2024-07)'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Copy SUSFS base files
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        # Apply base SUSFS patches
+        cp "${{ github.workspace }}/susfs4ksu/kernel_patches/fs/"* "${{ github.workspace }}/kernel/common/fs/"
+        cp "${{ github.workspace }}/susfs4ksu/kernel_patches/include/linux/"* "${{ github.workspace }}/kernel/common/include/linux/"
+        cp "${{ github.workspace }}"/susfs4ksu/kernel_patches/50_add_susfs_in_gki-*.patch ./
+
+    - name: Adapt fs/susfs.c before patching
+      # Upstream's credential helpers need __maybe_unused when no caller survives
+      # config pruning, and fs/susfs.c uses i_user_ns() which pre-6.3 kernels do
+      # not have. 6.18's fs/susfs.c is left on the verified 6.18 path.
+      if: inputs.version != 'android17-6.18'
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        python3 "${{ github.workspace }}/.github/scripts/susfs_guard_priority_helpers.py" fs/susfs.c
+        if grep -q 'i_user_ns' include/linux/fs.h; then
+          echo "i_user_ns() present - fs/susfs.c needs no idmap adaptation"
+        else
+          # Python, not sed: '&' in a sed replacement expands to the whole match.
+          python3 "${{ github.workspace }}/.github/scripts/susfs_idmap_compat.py" fs/susfs.c
+        fi
+
+    # Fake patches restored selectively: only -le (lower sublevel, context-adding)
+    # blocks are enabled. -ge blocks (context-removal, e.g. deleting #include lines
+    # like trace/hooks/blk.h and trace/hooks/mm.h) stay disabled because they break
+    # the SUSFS patch's own context on lts/newer sublevels. Restore individual -ge
+    # blocks from git history only if a specific sublevel regresses without them.
+    - name: Apply pre-patch tree fixes
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        case "${{ inputs.version }}" in
+          android12-5.10)
+            if [ "${{ inputs.sublevel }}" -le "43" ]; then
+              echo "Applying base.c Android 12 5.10 Fake Patch"
+              perl -i -pe 's/(int|size_t)\s+this_len\s*=\s*min_t\s*\(\s*\1\s*,/size_t this_len = min_t(size_t,/;' fs/proc/base.c
+            fi
+            if [ "${{ inputs.sublevel }}" -le "117" ]; then
+              echo "Applying fdinfo.c Android 12 5.10 Fake Patch"
+              python3 "${{ github.workspace }}/.github/scripts/susfs_fake_fdinfo.py" fs/notify/fdinfo.c
+            fi
+            ;;
+          android13-5.10)
+            echo "Applying Android 13 5.10 SUSFS fixes"
+            if [ "${{ inputs.sublevel }}" -le "107" ]; then
+              echo "Applying fdinfo.c Android 13 5.10 Fake Patch"
+              python3 "${{ github.workspace }}/.github/scripts/susfs_fake_fdinfo.py" fs/notify/fdinfo.c
+            fi
+            ;;
+          android13-5.15)
+            echo "Applying Android 13 5.15 SUSFS fixes"
+            if [ "${{ inputs.sublevel }}" -le "41" ]; then
+              echo "Applying namespace.c Android 13 5.15 SUSFS fixes"
+              sed -i '/^#include <linux\/shmem_fs.h>$/a #include <linux/mnt_idmapping.h>' fs/namespace.c
+              echo "Applying open.c Android 13 5.15 Fake Patch"
+              sed -i '/^#include <linux\/compat.h>$/a #include <linux/mnt_idmapping.h>' fs/open.c
+              # These sublevels have the idmapped-mount helpers in include/linux/fs.h
+              # but never shipped include/linux/mnt_idmapping.h (it appears only on
+              # later branches). The include is needed as patch hunk context, so stub
+              # the header when it is absent - an empty header is enough because
+              # i_uid_into_mnt() comes from fs.h. Without this, the leg patches and
+              # then dies with "fatal error: 'linux/mnt_idmapping.h' file not found"
+              # (job 122615422468, 5.15.41-android13-2022-10).
+              if [ ! -f include/linux/mnt_idmapping.h ]; then
+                printf '/* Stub: mnt idmap helpers live in linux/fs.h on this sublevel. */\n' \
+                  > include/linux/mnt_idmapping.h
+                echo "  stubbed include/linux/mnt_idmapping.h"
+              fi
+              echo "Applying fdinfo.c Android 13 5.15 Fake Patch"
+              python3 "${{ github.workspace }}/.github/scripts/susfs_fake_fdinfo.py" fs/notify/fdinfo.c
+            fi
+            # -ge 197 blocks stay disabled (context removal breaks SUSFS patch context)
+            ;;
+          android14-6.1)
+            if [ "${{ inputs.sublevel }}" -le "25" ]; then
+              echo "Applying base.c Android 14 6.1 Fake Patch"
+              sed -i '/^#include <trace\/events\/oom.h>$/a #include <trace/hooks/sched.h>' fs/proc/base.c
+            fi
+            if [ "${{ inputs.sublevel }}" -le "141" ]; then
+              echo "Applying base.c Android 14 6.1 Fake Patch"
+              sed -i '/^#include <linux\/cpufreq_times.h>$/a #include <linux/dma-buf.h>' fs/proc/base.c
+            fi
+            # -ge 157 blocks stay disabled (context removal breaks SUSFS patch context)
+            ;;
+          android15-6.6)
+            echo "Applying 6.6 SUSFS fixes"
+            if [ "${{ inputs.sublevel }}" -le "30" ]; then
+              # Brace the show_smaps_rollup "Case 4" block so the patch's hunk #6
+              # matches. The previous inline python one-liner had an unbalanced
+              # regex and raised on every run, so this reshape never happened.
+              python3 "${{ github.workspace }}/.github/scripts/susfs_fake_66_smaps.py" fs/proc/task_mmu.c apply
+            fi
+            if [ "${{ inputs.sublevel }}" -le "30" ] && [ "${{ inputs.ack_release_month }}" = "2024-07" ]; then
+              echo "Adding __fold_filemap_fixup_entry stub for 2024-07 kernels"
+              sed -i '/^#include <asm\/elf.h>$/i #ifndef __fold_filemap_fixup_entry\nstatic inline void __fold_filemap_fixup_entry(struct vma_iterator *iter, unsigned long *end) { }\n#endif /* __fold_filemap_fixup_entry */\n' fs/proc/task_mmu.c
+            fi
+            if [ "${{ inputs.sublevel }}" -le "92" ]; then
+              echo "Applying base.c Android 15 6.6 Fake Patch"
+              sed -i '/^#include <linux\/cpufreq_times.h>$/a #include <linux/dma-buf.h>' fs/proc/base.c
+            fi
+            if [ "${{ inputs.sublevel }}" -le "57" ]; then
+              echo "Applying base.c Android 15 6.6 Fake Patch"
+              sed -i '/^#include <linux\/sched\/sysctl.h>$/a #include <linux/zswap.h>' mm/memory.c
+            fi
+            ;;
+        esac
+
+    - name: Restore patch include context
+      # Google keeps dropping `#include <trace/hooks/*.h>` lines from the GKI
+      # sources while the SUSFS patch still lists them as hunk #1 context, so
+      # patch fails on those sublevels (namespace.c, task_mmu.c, super.c...).
+      # Re-insert the missing include lines in the order the patch expects and
+      # stub any header that no longer exists. Idempotent, no version gates.
+      if: inputs.version != 'android17-6.18'
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        python3 "${{ github.workspace }}/.github/scripts/susfs_restore_context.py" \
+          "50_add_susfs_in_gki-${{ inputs.version }}.patch" "$PWD"
+
+    - name: Apply Kernel SUSFS Patches
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        if [ "${{ inputs.version }}" = "android17-6.18" ]; then
+          patch -p1 < 50_add_susfs_in_gki-android16-6.12.patch \
+            || echo "WARNING: 6.18 base patch exited $? - continuing, rejects are handled below"
+
+          fixdir="${{ github.workspace }}/.github/actions/susfs-patches"
+          if grep -q '__VM_NO_COMPAT' fs/proc/task_mmu.c 2>/dev/null; then
+            patch -p1 < "$fixdir/6.18_fix_page_compat.patch"
+          fi
+
+          for rej in $(find . -name '*.rej' | sort); do
+            fix="$fixdir/6.18_fix_rej_$(basename "$rej" .rej).patch"
+            if [ -f "$fix" ]; then
+              patch -p1 < "$fix" && rm -f "$rej"
+            else
+              echo "no fix patch for $rej"
+            fi
+          done
+
+          # 6.18 deltas the 6.12 patch cannot carry: struct mount lost
+          # mnt_umounting and its slave lists became hlist, GKI now errors on
+          # missing prototypes, and SELinux split per-cred state out of
+          # task_security_struct into cred_security_struct.
+          if grep -q 'INIT_LIST_HEAD(&mnt->mnt_umounting);' fs/namespace.c; then
+            patch -p1 < "$fixdir/6.18_fix_api_deltas.patch"
+          fi
+
+          # 6.18 renumbered LOOKUP_* to BIT(n), so susfs_def.h's private
+          # ND_FLAGS_LOOKUP_LAST (0x2000000) collides with
+          # LOOKUP_NO_MAGICLINKS (BIT(25)) and breaks procfs magic links.
+          patch -p1 < "$fixdir/6.18_fix_nd_flags.patch"
+        elif [ "${{ inputs.version }}" = "android16-6.12" ]; then
+          # 6.12 spans the show_smaps_rollup refactor and the fs/exec.c dma-buf
+          # include: sublevels below 6.12.92 predate both, so plain `patch`
+          # rejects hunk #1 of exec.c and hunks #4-6 of task_mmu.c. Adapt the
+          # patch to the tree's shape first (ported from PR #342).
+          python3 "${{ github.workspace }}/.github/scripts/apply_susfs_compat.py" \
+            "$PWD" "50_add_susfs_in_gki-${{ inputs.version }}.patch"
+        else
+          # Deliberately no --forward (PR #342 uses --batch --forward here):
+          # a reversed/already-applied hunk must fail loudly, not be skipped.
+          if ! patch -p1 < 50_add_susfs_in_gki-${{ inputs.version }}.patch; then
+            # Two rejects are expected, each handled only when the reject IS the
+            # hunk we know about against the tree shape we know about. Anything
+            # else - another file's reject, or the same hunk against a tree that
+            # already carries the fix - still fails the step.
+            fixed=""
+
+            # 5.10/5.15 lts backported `if (error) goto out_path;` after
+            # vfs_getattr() in vfs_statx(), which this SUSFS hunk predates, so
+            # hunk #6 (the getname_flags + SUS_KSTAT rewrite) no longer matches.
+            if [ -f fs/stat.c.rej ] \
+               && grep -q '^+orig_flow:' fs/stat.c.rej \
+               && grep -qF 'error = user_path_at(dfd, filename, lookup_flags, &path);' fs/stat.c \
+               && patch -p1 < "${{ github.workspace }}/.github/actions/susfs-patches/stat_vfs_statx_lts.patch"; then
+              rm -f fs/stat.c.rej
+              fixed="fs/stat.c: vfs_statx() reshaped for the lts vfs_getattr() error check"
+            fi
+
+            # 6.1.25 (android14-6.1-2023-10) predates --lto-clang in
+            # scripts/kallsyms.c: the usage() string has no such option and the
+            # getopt_long table has no such row, so the SUSFS hunks #1 and #4 -
+            # which anchor on both - reject. Reshape them for a tree without
+            # --lto-clang; the patch is written against that tree only.
+            if [ -f scripts/kallsyms.c.rej ] \
+               && grep -q 'ksu-susfs-symbol-hide' scripts/kallsyms.c.rej \
+               && ! grep -q 'lto-clang' scripts/kallsyms.c \
+               && patch -p1 < "${{ github.workspace }}/.github/actions/susfs-patches/scripts_kallsyms_no_lto_clang.patch"; then
+              rm -f scripts/kallsyms.c.rej
+              echo "scripts/kallsyms.c: reshaped for a tree that predates --lto-clang"
+              fixed="${fixed:+$fixed; }scripts/kallsyms.c"
+            fi
+
+            leftovers="$(find . -name '*.rej')"
+            if [ -z "$fixed" ]; then
+              echo "::error::SUSFS patch rejects are not covered by any fix patch" >&2
+              exit 1
+            fi
+            if [ -n "$leftovers" ]; then
+              echo "::error::unexpected patch rejects: ${leftovers}" >&2
+              exit 1
+            fi
+            echo "SUSFS rejects resolved: ${fixed}"
+          fi
+        fi
+
+        # The 5.10/5.15/6.1 SUSFS patches widen show_fdinfo() to a 3-argument
+        # callback but leave fanotify_fdinfo() at two, which only compiles while
+        # CONFIG_FANOTIFY=n. With fanotify on (PR #349) it is a hard error.
+        if [ "${{ inputs.version }}" != "android17-6.18" ]; then
+          python3 "${{ github.workspace }}/.github/scripts/susfs_fdinfo_fanotify_arity.py" "$PWD"
+        fi
+
+        # SUSFS's OPEN_REDIRECT code unconditionally calls VMA_PAD_START(), which
+        # only exists on GKI branches that carry Google's page-size-migration
+        # feature (added to each android version's kernel/common branch at a
+        # different, sometime later, ack_release_month). Older ACK release months in
+        # our build matrix predate it, so fall back to a no-padding definition
+        # when the real header/macro isn't present. This is version-agnostic and
+        # a no-op wherever the real header already provides it.
+        if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+          sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          echo "Added VMA_PAD_START fallback definition to fs/proc/task_mmu.c"
+        fi

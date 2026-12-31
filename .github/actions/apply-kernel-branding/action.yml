@@ -1,0 +1,70 @@
+name: 'Apply Kernel Branding & Timestamp'
+description: 'Apply kernel branding to kernel version string'
+inputs:
+  variant:
+    description: 'Variant of kernel to apply branding to'
+    required: true
+  kernel_version:
+    description: 'Kernel version (e.g., 6.1)'
+    required: true
+  android_version:
+    description: 'Android version (e.g., android14)'
+    required: true
+  version:
+    description: 'Combined version (e.g., android14-6.1)'
+    required: true
+  sublevel:
+    description: 'Sublevel of kernel version (e.g., 1)'
+    required: true
+  brand_name:
+    description: 'Branding text appended to the version (e.g., Wild). Empty = stock version string.'
+    required: false
+    default: thefloresto
+  keep_kmi:
+    description: 'Keep stock KMI generation suffix (e.g., -8) and append brand after it. Off = legacy hardcoded replace.'
+    required: false
+    default: 'false'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Apply Kernel Name Branding
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        BRAND="${{ inputs.brand_name }}"
+        if [ -z "$BRAND" ]; then
+          echo "brand_name is empty, keeping stock build identity"
+          echo "KERNEL_BUILD_USER=" >> "$GITHUB_ENV"
+          echo "KERNEL_BUILD_HOST=" >> "$GITHUB_ENV"
+          exit 0
+        fi
+
+        case "${ROOT_IMPLEMENTATION:-none}" in
+          next) ROOT_NAME="KernelSU-Next" ;;
+          kernelsu) ROOT_NAME="KernelSU" ;;
+          bakasu) ROOT_NAME="BakaSU" ;;
+          sukisu-ultra) ROOT_NAME="SukiSU-Ultra" ;;
+          kowsu) ROOT_NAME="KowSU" ;;
+          finasu) ROOT_NAME="FinaSU" ;;
+          none) ROOT_NAME="NoRoot" ;;
+          *) ROOT_NAME="NoRoot" ;;
+        esac
+
+        ROOT_VERSION=""
+        if [ -n "${ROOT_VERSION_CODE:-}" ]; then
+          ROOT_VERSION="$ROOT_VERSION_CODE"
+        elif [ -n "${ROOT_VERSION:-}" ] && [ "${ROOT_VERSION}" != "N/A" ]; then
+          ROOT_VERSION="$ROOT_VERSION"
+        fi
+
+        if [ -n "$ROOT_VERSION" ]; then
+          BUILD_USER="${BRAND}@${ROOT_NAME}-v${ROOT_VERSION}"
+        else
+          BUILD_USER="${BRAND}@${ROOT_NAME}"
+        fi
+
+        echo "KERNEL_BUILD_USER=$BUILD_USER" >> "$GITHUB_ENV"
+        echo "KERNEL_BUILD_HOST=build-host" >> "$GITHUB_ENV"
+        echo "Build identity: $BUILD_USER"
+        echo "Build host: build-host"

@@ -1,0 +1,37 @@
+name: 'Set Build Timestamp'
+description: 'Apply the workflow build timestamp captured once at run start'
+inputs:
+  source_date_epoch:
+    description: 'UTC Unix epoch captured once at workflow start'
+    required: true
+  build_timestamp:
+    description: 'UTC build timestamp string captured once at workflow start'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Apply Build Timestamp
+      shell: bash
+      env:
+        SOURCE_DATE_EPOCH_INPUT: ${{ inputs.source_date_epoch }}
+        BUILD_TIMESTAMP_INPUT: ${{ inputs.build_timestamp }}
+      run: |
+        set -euo pipefail
+        SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH_INPUT"
+        KBUILD_TS="$BUILD_TIMESTAMP_INPUT"
+        if ! [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+          echo "ERROR: source_date_epoch is not a Unix epoch: '$SOURCE_DATE_EPOCH'" >&2
+          exit 1
+        fi
+        if [ -z "$KBUILD_TS" ]; then
+          echo "ERROR: build_timestamp is empty" >&2
+          exit 1
+        fi
+        echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+        echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_TS" >> "$GITHUB_ENV"
+        # Keep git metadata aligned with the same workflow-wide timestamp.
+        GIT_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')"
+        echo "GIT_COMMITTER_DATE=${GIT_DATE}" >> "$GITHUB_ENV"
+        echo "GIT_AUTHOR_DATE=${GIT_DATE}" >> "$GITHUB_ENV"
+        echo "Build timestamp set to: $KBUILD_TS (epoch: $SOURCE_DATE_EPOCH)"

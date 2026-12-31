@@ -1,0 +1,105 @@
+name: Build pinned NoMount metamodule
+description: Package a flashable NoMount LKM metamodule from the exact NoMount source SHA
+inputs:
+  commit:
+    description: 'Full immutable NoMount commit SHA'
+    required: true
+outputs:
+  module_path:
+    description: 'Path to the flashable metamodule ZIP'
+    value: ${{ steps.package.outputs.module_path }}
+  module_dir:
+    description: 'Path to the extracted metamodule directory (module.prop, bin/, ...)'
+    value: ${{ steps.package.outputs.module_dir }}
+  commit:
+    description: 'Verified NoMount source SHA'
+    value: ${{ steps.package.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Zig
+      uses: jetsung/setup-zig@v0.0.4
+      with:
+        version: master
+
+    - name: Build and package matching metamodule
+      id: package
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        expected_commit="${{ inputs.commit }}"
+        if ! [[ "$expected_commit" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "NoMount commit must be a full 40-character SHA." >&2
+          exit 2
+        fi
+
+        source_dir="${RUNNER_TEMP}/nomount-module-source"
+        module_dir="${RUNNER_TEMP}/nomount-metamodule"
+        module_zip="${RUNNER_TEMP}/NoMount-${expected_commit}.zip"
+        retry() {
+          local n=0
+          until [ "$n" -ge 5 ]; do
+            "$@" && return 0
+            n=$((n+1))
+            echo "retry $n/5 failed for: $*" >&2
+            sleep 5
+          done
+          return 1
+        }
+        clone_nomount() {
+          local n=0
+          until [ "$n" -ge 5 ]; do
+            rm -rf "$source_dir"
+            if git clone --no-checkout https://github.com/maxsteeel/nomount.git "$source_dir"; then
+              return 0
+            fi
+            n=$((n+1))
+            echo "clone retry $n/5 failed for nomount" >&2
+            sleep 5
+          done
+          return 1
+        }
+        clone_nomount
+        retry git -C "$source_dir" fetch --depth=1 origin "$expected_commit"
+        retry git -C "$source_dir" checkout --detach "$expected_commit"
+        actual_commit="$(git -C "$source_dir" rev-parse HEAD)"
+        if [ "$actual_commit" != "$expected_commit" ]; then
+          echo "NoMount module source mismatch: expected $expected_commit, got $actual_commit." >&2
+          exit 1
+        fi
+
+        mkdir -p "$source_dir/bin"
+        (
+          cd "$source_dir/userspace/src"
+          # nm.c became a normal libc program in upstream 611f242 ("module:
+          # drop shell injection pipeline, call nm directly"): it has main() and
+          # pulls <unistd.h>/<string.h>. Our build added -nostdlib, which removes
+          # the libc headers entirely and died with
+          #   ./nm.h:4:10: fatal error: 'unistd.h' file not found
+          # Upstream's own CI never passed -nostdlib, and drops --entry=_start
+          # now that main() exists, so this mirrors it exactly.
+          zig cc -target aarch64-linux -Oz -mcmodel=tiny -static -ffreestanding \
+            -fno-unwind-tables -fno-ident -Wno-invalid-noreturn \
+            -mllvm -enable-machine-outliner=always nm.c -o ../../bin/nm-arm64
+          zig cc -target arm-linux -Oz -static -ffreestanding \
+            -fno-unwind-tables -fno-ident -Wno-invalid-noreturn \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            nm.c -o ../../bin/nm-arm
+        )
+
+        cp -a "$source_dir/module" "$module_dir"
+        mkdir -p "$module_dir/bin"
+        install -m 0755 "$source_dir/bin/nm-arm64" "$module_dir/bin/nm-arm64"
+        install -m 0755 "$source_dir/bin/nm-arm" "$module_dir/bin/nm-arm"
+        sed -i "s/^versionCode=.*/versionCode=1/" "$module_dir/module.prop"
+        printf '%s\n' "$actual_commit" > "$module_dir/NOMOUNT_SOURCE_COMMIT"
+        (
+          cd "$module_dir"
+          zip -qr "$module_zip" .
+        )
+        sha256sum "$module_zip" > "${module_zip}.sha256"
+        echo "module_path=$module_zip" >> "$GITHUB_OUTPUT"
+        echo "module_dir=$module_dir" >> "$GITHUB_OUTPUT"
+        echo "commit=$actual_commit" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,1783 @@
+name: Build Kernels
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "Release Type"
+        type: choice
+        options:
+          - CI
+          - Pre-Release
+          - Release
+        default: CI
+      allow_version_mismatch:
+        description: "Force-load modules with mismatched symbol versions ( force check_version() to pass )"
+        type: boolean
+        default: false
+      kernel_build_version:
+        description: "Kernel Version"
+        type: choice
+        options:
+          - All
+          - 5.10.x-android12
+          - 5.10.x-android13
+          - 5.15.x-android13
+          - 5.15.x-android14
+          - 6.1.x-android14
+          - 6.6.x-android15
+          - 6.12.x-android16
+          - 6.18.x-android17
+        default: All
+      ack_release_month:
+        description: "ACK release branch month (YYYY-MM), kernel sublevel, lts, or All (no filter); selects the Android Common Kernel branch, not the device security patch level"
+        required: true
+        type: string
+        default: All
+      page_size:
+        description: "ARM64 page size. 16k requires explicitly selecting Kernel Version 6.1.x-android14, 6.6.x-android15, 6.12.x-android16 or 6.18.x-android17 (All is rejected)"
+        type: choice
+        options:
+          - 4k
+          - 16k
+        default: 4k
+      brand_name:
+        description: "Kernel Branding (empty = stock version string)"
+        type: string
+        default: thefloresto
+      keep_kmi:
+        description: "Keep stock KMI generation suffix in kernel version (fix #265)"
+        type: boolean
+        default: false
+      commit_mode:
+        description: "latest = branch tips, verified = audited pins"
+        required: false
+        type: choice
+        options:
+          - latest
+          - verified
+        default: verified
+      root_flavor:
+        description: "Root Flavor"
+        type: choice
+        options:
+          - KernelSU-Next
+          - KernelSU
+          - BakaSU
+          - SukiSU-Ultra
+          - KowSU
+          - FinaSU
+          - No Root
+          - All (KernelSU-Next + KernelSU + BakaSU)
+        default: All (KernelSU-Next + KernelSU + BakaSU)
+      use_susfs:
+        description: "SUSFS"
+        type: boolean
+        default: true
+      use_nomount:
+        description: "NoMount"
+        type: boolean
+        default: false
+      use_bbg:
+        description: "Baseband Guard"
+        type: boolean
+        default: true
+      use_net:
+        description: "Networking"
+        type: boolean
+        default: true
+      use_ds:
+        description: "DroidSpaces"
+        type: boolean
+        default: false
+      use_usba:
+        description: "USB Arsenal (USB gadget patches + configs)"
+        type: boolean
+        default: false
+      use_ntsync:
+        description: "NTSync"
+        type: boolean
+        default: false
+      use_ptrace:
+        description: "Ptrace Patch"
+        type: boolean
+        default: true
+      use_unicode:
+        description: "Unicode Fix"
+        type: boolean
+        default: true
+      use_perf:
+        description: "Performance"
+        type: boolean
+        default: false
+      use_bpf:
+        description: "BPF Stack (BTF + eBPF + FUSE-BPF). Stock =y on 5.15+; on android12-5.10 this step is the only thing that enables BTF"
+        type: boolean
+        default: false
+      use_misc:
+        description: 'Misc baseline: OVERLAY_FS, TMPFS_XATTR/POSIX_ACL, KALLSYMS_ALL'
+        type: boolean
+        default: true
+      test_release_notes:
+        description: "Render release notes preview only (skip all builds + release)"
+        type: boolean
+        default: false
+jobs:
+  resolve-sources:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      nomount_commit: ${{ steps.resolve.outputs.nomount_commit }}
+      usba_commit: ${{ steps.resolve.outputs.usba_commit }}
+      kernelsu_commit: ${{ steps.resolve.outputs.kernelsu_commit }}
+      next_base_commit: ${{ steps.resolve.outputs.next_base_commit }}
+      root_matrix: ${{ steps.resolve.outputs.root_matrix }}
+      susfs_commit_android12_5_10: ${{ steps.resolve.outputs.susfs_commit_android12_5_10 }}
+      susfs_commit_android13_5_10: ${{ steps.resolve.outputs.susfs_commit_android13_5_10 }}
+      susfs_commit_android13_5_15: ${{ steps.resolve.outputs.susfs_commit_android13_5_15 }}
+      susfs_commit_android14_5_15: ${{ steps.resolve.outputs.susfs_commit_android14_5_15 }}
+      susfs_commit_android14_6_1: ${{ steps.resolve.outputs.susfs_commit_android14_6_1 }}
+      susfs_commit_android15_6_6: ${{ steps.resolve.outputs.susfs_commit_android15_6_6 }}
+      susfs_commit_android16_6_12: ${{ steps.resolve.outputs.susfs_commit_android16_6_12 }}
+      susfs_commit_android12_5_10_bakasu: ${{ steps.resolve.outputs.susfs_commit_android12_5_10_bakasu }}
+      susfs_commit_android13_5_10_bakasu: ${{ steps.resolve.outputs.susfs_commit_android13_5_10_bakasu }}
+      susfs_commit_android13_5_15_bakasu: ${{ steps.resolve.outputs.susfs_commit_android13_5_15_bakasu }}
+      susfs_commit_android14_5_15_bakasu: ${{ steps.resolve.outputs.susfs_commit_android14_5_15_bakasu }}
+      susfs_commit_android14_6_1_bakasu: ${{ steps.resolve.outputs.susfs_commit_android14_6_1_bakasu }}
+      susfs_commit_android15_6_6_bakasu: ${{ steps.resolve.outputs.susfs_commit_android15_6_6_bakasu }}
+      susfs_commit_android16_6_12_bakasu: ${{ steps.resolve.outputs.susfs_commit_android16_6_12_bakasu }}
+      susfs_commit_android12_5_10_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android12_5_10_sukisu_ultra }}
+      susfs_commit_android13_5_10_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android13_5_10_sukisu_ultra }}
+      susfs_commit_android13_5_15_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android13_5_15_sukisu_ultra }}
+      susfs_commit_android14_5_15_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android14_5_15_sukisu_ultra }}
+      susfs_commit_android14_6_1_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android14_6_1_sukisu_ultra }}
+      susfs_commit_android15_6_6_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android15_6_6_sukisu_ultra }}
+      susfs_commit_android16_6_12_sukisu_ultra: ${{ steps.resolve.outputs.susfs_commit_android16_6_12_sukisu_ultra }}
+      ksu_commit: ${{ steps.resolve.outputs.ksu_commit }}
+      bakasu_commit: ${{ steps.resolve.outputs.bakasu_commit }}
+      sukisu_ultra_commit: ${{ steps.resolve.outputs.sukisu_ultra_commit }}
+      finasu_commit: ${{ steps.resolve.outputs.finasu_commit }}
+      kowsu_commit: ${{ steps.resolve.outputs.kowsu_commit }}
+      kernel_patches_commit: ${{ steps.resolve.outputs.kernel_patches_commit }}
+      anykernel3_commit: ${{ steps.resolve.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ steps.resolve.outputs.droidspaces_commit }}
+      feature_set: ${{ steps.features.outputs.feature_set }}
+      manager_list: ${{ steps.manager.outputs.manager_list }}
+      source_date_epoch: ${{ steps.timestamp.outputs.source_date_epoch }}
+      build_timestamp: ${{ steps.timestamp.outputs.build_timestamp }}
+    steps:
+      - name: Capture build timestamp
+        id: timestamp
+        shell: bash
+        env:
+          RUN_STARTED_AT: ${{ github.run_started_at }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RUN_STARTED_AT" ]; then
+            SOURCE_DATE_EPOCH="$(date -u -d "$RUN_STARTED_AT" +%s)"
+          else
+            SOURCE_DATE_EPOCH="$(date -u +%s)"
+          fi
+          BUILD_TIMESTAMP="$(date -u -d "@$SOURCE_DATE_EPOCH" '+%a %b %d %H:%M:%S UTC %Y')"
+          echo "source_date_epoch=$SOURCE_DATE_EPOCH" >> "$GITHUB_OUTPUT"
+          echo "build_timestamp=$BUILD_TIMESTAMP" >> "$GITHUB_OUTPUT"
+          echo "Build timestamp captured at workflow start: $BUILD_TIMESTAMP (epoch: $SOURCE_DATE_EPOCH)"
+
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Validate page size selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          PAGE_SIZE="${{ inputs.page_size || '4k' }}"
+          KVER="${{ inputs.kernel_build_version || 'All' }}"
+          [ "$PAGE_SIZE" = "16k" ] || exit 0
+          # Only these GKI families use a Kleaf build branch exposing
+          # --page_size (main-kernel-build-2023/2024, main-kernel-2025).
+          case "$KVER" in
+            6.1.x-android14|6.6.x-android15|6.12.x-android16|6.18.x-android17) ;;
+            *)
+              echo "ERROR: page_size=16k requires kernel_build_version to be one of:" >&2
+              echo "  6.1.x-android14, 6.6.x-android15, 6.12.x-android16, 6.18.x-android17" >&2
+              echo "Got: '${KVER}'." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve latest component commits
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Commit resolution mode. 'latest' (default) resolves branch tips at
+          # run time via git ls-remote. 'verified' uses the audited pins below for
+          # NoMount, kernelsu/bakasu roots, and SUSFS; KernelSU-Next stays latest.
+          COMMIT_MODE="${{ inputs.commit_mode || 'verified' }}"
+          echo "commit_mode=${COMMIT_MODE}"
+
+          retry() {
+            local n=0
+            until [ "$n" -ge 5 ]; do
+              "$@" && return 0
+              n=$((n+1))
+              echo "retry $n/5 failed for: $*" >&2
+              sleep 5
+            done
+            return 1
+          }
+
+          resolve_sha() { # repo ref
+            retry git ls-remote "$1" "$2" | awk '{print $1; exit}'
+          }
+
+          emit() { # key value
+            if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve $1 (got: ${2:-empty})" >&2
+              exit 1
+            fi
+            echo "$1=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          # Audited pins. Used only when commit_mode=verified.
+          # Refreshed 2026-12-30 to each upstream branch tip.
+          # NoMount is deliberately NOT pinned: it is a module-side component
+          # with no kernel contract, so it always tracks the dev tip even in
+          # verified mode (see the nomount_commit emit below).
+          # KernelSU: official main tip (06932810, 2026-12-30, "manager: Update
+          # Miuix to 0.9.5-rc08").
+          PIN_KERNELSU="069328106328df363e33d6c0cbd66d4e8f181bed"
+          # BakaSU: official main tip (177b0144, 2026-12-27, "manager: fix WebUI
+          # dark mode on Android < 10 (#737)"). The current SUSFS 50_add patches
+          # no longer reference fake_state, so the old 5-family link warning is
+          # gone.
+          PIN_BAKASU="177b01445693d697d8d0bfb03b9a07debbdd9053"
+          # SukiSU-Ultra: builtin tip (4bec532d, 2026-11-15, "bump Version
+          # Number"). The repo's default branch (main) is used only for
+          # SUSFS-off builds, which resolve it at run time rather than from this
+          # pin.
+          PIN_SUKISU_ULTRA="4bec532dd447e2852aa8932afa768255350c103a"
+          # FinaSU: susfs-integrated fork of the tiann restructure; master tip
+          # b044a462 (2026-12-29, "manager: Respect custom fonts in COUI top app
+          # bars").
+          PIN_FINASU="b044a4626e2877296747018138ed328c0006a7fa"
+          # SUSFS (gitlab simonpunk/susfs4ksu): all seven gki-<family> branches
+          # are at their 2026-12-31 UTC tip ("kernel: sus_path: Always make sus
+          # paths visible to root allowed apps."). No new CONFIG_KSU_SUSFS_*
+          # symbols vs the previous pins.
+          declare -A PIN_SUSFS=(
+            [susfs_commit_android12_5_10]="fecbf967f1aa60b90adc8237ab79a615f603f578"
+            [susfs_commit_android13_5_10]="e49df202d04e88576bd3f48a924938532ce0cb86"
+            [susfs_commit_android13_5_15]="9817513a5b7319c90837c9e2c1a5323cc035d271"
+            [susfs_commit_android14_5_15]="7471aecafb628fbdeb840c8b74727ef8030fc33b"
+            [susfs_commit_android14_6_1]="90bb1e355dce7658cdf45f5a4b3ee063458bba06"
+            [susfs_commit_android15_6_6]="aa6ebdc5fc46559de160561f25f4b0be6e8c465d"
+            [susfs_commit_android16_6_12]="05766abf97f42e935e84af519823ee857714cefa"
+          )
+          # BakaSU keeps its own SUSFS pin set (kept separate so it can diverge
+          # again). Values = the same verified branch tips as PIN_SUSFS.
+          declare -A PIN_SUSFS_BAKASU=(
+            [susfs_commit_android12_5_10]="fecbf967f1aa60b90adc8237ab79a615f603f578"
+            [susfs_commit_android13_5_10]="e49df202d04e88576bd3f48a924938532ce0cb86"
+            [susfs_commit_android13_5_15]="9817513a5b7319c90837c9e2c1a5323cc035d271"
+            [susfs_commit_android14_5_15]="7471aecafb628fbdeb840c8b74727ef8030fc33b"
+            [susfs_commit_android14_6_1]="90bb1e355dce7658cdf45f5a4b3ee063458bba06"
+            [susfs_commit_android15_6_6]="aa6ebdc5fc46559de160561f25f4b0be6e8c465d"
+            [susfs_commit_android16_6_12]="05766abf97f42e935e84af519823ee857714cefa"
+          )
+          # SukiSU-Ultra keeps its own SUSFS pin set too (same starting values).
+          declare -A PIN_SUSFS_SUKISU_ULTRA=(
+            [susfs_commit_android12_5_10]="fecbf967f1aa60b90adc8237ab79a615f603f578"
+            [susfs_commit_android13_5_10]="e49df202d04e88576bd3f48a924938532ce0cb86"
+            [susfs_commit_android13_5_15]="9817513a5b7319c90837c9e2c1a5323cc035d271"
+            [susfs_commit_android14_5_15]="7471aecafb628fbdeb840c8b74727ef8030fc33b"
+            [susfs_commit_android14_6_1]="90bb1e355dce7658cdf45f5a4b3ee063458bba06"
+            [susfs_commit_android15_6_6]="aa6ebdc5fc46559de160561f25f4b0be6e8c465d"
+            [susfs_commit_android16_6_12]="05766abf97f42e935e84af519823ee857714cefa"
+          )
+
+          pick() { # pinned repo ref  -> pinned when verified, else latest
+            local pinned="$1" repo="$2" ref="$3"
+            if [ "$COMMIT_MODE" = "verified" ] && [ -n "$pinned" ]; then
+              echo "$pinned"
+            else
+              resolve_sha "$repo" "$ref"
+            fi
+          }
+
+          # NoMount (pinned in verified mode, else dev tip)
+          # NoMount always tracks the dev tip - never pinned, in either mode.
+          emit nomount_commit "$(resolve_sha https://github.com/maxsteeel/nomount.git refs/heads/dev)"
+
+          # USB-Arsenal has no pin: the build clones its default branch, so the
+          # tip resolved here is what the notes report. Only used for the notes,
+          # never fed back into the build.
+          emit usba_commit "$(resolve_sha https://github.com/ravindu644/USB-Arsenal.git refs/heads/main)"
+
+          # KernelSU-Next manager - always built from the official repo's dev branch.
+          # pershoot's fork is used only for the kernel SUSFS integration (root_commit below),
+          # never for the manager. Manager always builds at latest.
+          emit kernelsu_commit "$(resolve_sha https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev)"
+
+          # Selected root implementation(s). Maps the human-facing choice
+          # (KernelSU-Next / KernelSU / BakaSU / SukiSU-Ultra / KowSU /
+          # No Root / All) to internal root-setup flavors (next / kernelsu /
+          # bakasu / sukisu-ultra / kowsu / none). 'All' emits a matrix of
+          # the three core root flavors plus each pinned commit; SukiSU-Ultra,
+          # KowSU, and No Root are opt-in only and never part of 'All'.
+          #
+          # kernelsu, bakasu, and sukisu-ultra pin in verified mode;
+          # KernelSU-Next (next) always builds at latest.
+          # With SUSFS off, every root tracks latest instead of pins:
+          # SukiSU-Ultra follows main (builtin only matters for SUSFS builds).
+          if [ "${{ inputs.use_susfs }}" = "true" ]; then
+            KERNELSU_COMMIT="$(pick "$PIN_KERNELSU" https://github.com/tiann/KernelSU.git refs/heads/main)"
+            BAKASU_COMMIT="$(pick "$PIN_BAKASU" https://github.com/Baka-SU/BakaSU.git refs/heads/main)"
+            SUKISU_ULTRA_COMMIT="$(pick "$PIN_SUKISU_ULTRA" https://github.com/SukiSU-Ultra/SukiSU-Ultra.git refs/heads/builtin)"
+            FINASU_COMMIT="$(pick "$PIN_FINASU" https://github.com/LyraVoid/FinaSU.git refs/heads/master)"
+          else
+            KERNELSU_COMMIT="$(resolve_sha https://github.com/tiann/KernelSU.git refs/heads/main)"
+            BAKASU_COMMIT="$(resolve_sha https://github.com/Baka-SU/BakaSU.git refs/heads/main)"
+            SUKISU_ULTRA_COMMIT="$(resolve_sha https://github.com/SukiSU-Ultra/SukiSU-Ultra.git refs/heads/main)"
+            FINASU_COMMIT="$(resolve_sha https://github.com/LyraVoid/FinaSU.git refs/heads/master)"
+          fi
+          emit ksu_commit "$KERNELSU_COMMIT"
+          emit bakasu_commit "$BAKASU_COMMIT"
+          emit sukisu_ultra_commit "$SUKISU_ULTRA_COMMIT"
+          # FinaSU ships susfs kernel-side and hard-depends on it (unguarded
+          # linux/susfs.h includes), so it is only valid with SUSFS on;
+          # susfs-off finasu builds are rejected in build.yml.
+          emit finasu_commit "$FINASU_COMMIT"
+          # KowSU has no SUSFS support, so it always tracks latest on master
+          # (it can only ever run with SUSFS off — enforced below).
+          KOWSU_COMMIT="$(resolve_sha https://github.com/KOWX712/KernelSU.git refs/heads/master)"
+          emit kowsu_commit "$KOWSU_COMMIT"
+          if [ "${{ inputs.use_susfs }}" = "true" ]; then
+            NEXT_COMMIT="$(resolve_sha https://github.com/pershoot/KernelSU-Next.git refs/heads/dev-susfs)"
+          else
+            NEXT_COMMIT="$(resolve_sha https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev)"
+          fi
+
+          # The kernel reports 30000 + count(merge-base(KSU HEAD, upstream dev))
+          # -- see .github/actions/root-setup. The manager has to be resolved at
+          # that same upstream commit, not at the fork tip: the fork tip is a
+          # fork-only SHA with no manager CI behind it, and pairing a manager
+          # from a different commit is what let a kernel reporting 33405 sit
+          # next to a manager reporting 33442.
+          if [ "${{ inputs.use_susfs }}" = "true" ]; then
+            # Compare within the fork first: pershoot mirrors upstream dev, and
+            # the path needs no owner:branch colon. Across-repo compare is the
+            # fallback. curl with an explicit token on purpose -- `gh` is not
+            # authenticated inside this job, which silently yielded an empty
+            # base on run 41005208268 and left the pairing to the fallback.
+            NEXT_BASE=""
+            for cmp_url in \
+              "https://api.github.com/repos/pershoot/KernelSU-Next/compare/dev...dev-susfs" \
+              "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/compare/dev...pershoot:dev-susfs"; do
+              NEXT_BASE="$(curl -fsSL --max-time 30 --retry 3 \
+                -H "Authorization: Bearer ${{ github.token }}" \
+                -H "Accept: application/vnd.github+json" \
+                "$cmp_url" 2>/dev/null | jq -r '.merge_base_commit.sha // empty' 2>/dev/null || true)"
+              [[ "${NEXT_BASE:-}" =~ ^[0-9a-f]{40}$ ]] && break
+              NEXT_BASE=""
+            done
+            if [ -z "$NEXT_BASE" ]; then
+              echo "WARNING: could not resolve the pershoot dev-susfs merge base; manager tracks the fork tip" >&2
+              NEXT_BASE="$NEXT_COMMIT"
+            else
+              echo "[+] KernelSU-Next manager base ${NEXT_BASE:0:12} (merge-base with upstream dev)"
+            fi
+          else
+            NEXT_BASE="$NEXT_COMMIT"
+          fi
+          emit next_base_commit "$NEXT_BASE"
+
+          mk_entry() { # flavor variant commit
+            printf '{"root_flavor":"%s","variant":"%s","root_commit":"%s"}' "$1" "$2" "$3"
+          }
+
+          # The default must be the exact label the "All" arm matches below.
+          # Keep these in sync.
+          case "${{ inputs.root_flavor || 'All (KernelSU-Next + KernelSU + BakaSU)' }}" in
+            KernelSU)
+              ROOT_MATRIX="[$(mk_entry kernelsu KernelSU "$KERNELSU_COMMIT")]"
+              ;;
+            KernelSU-Next)
+              ROOT_MATRIX="[$(mk_entry next KernelSU-Next "$NEXT_COMMIT")]"
+              ;;
+            BakaSU)
+              ROOT_MATRIX="[$(mk_entry bakasu BakaSU "$BAKASU_COMMIT")]"
+              ;;
+            SukiSU-Ultra)
+              ROOT_MATRIX="[$(mk_entry sukisu-ultra SukiSU-Ultra "$SUKISU_ULTRA_COMMIT")]"
+              ;;
+            FinaSU)
+              if [ "${{ inputs.use_susfs }}" = "false" ]; then
+                echo "ERROR: FinaSU requires SUSFS — re-run with SUSFS on." >&2
+                exit 1
+              fi
+              ROOT_MATRIX="[$(mk_entry finasu FinaSU "$FINASU_COMMIT")]"
+              ;;
+            KowSU)
+              if [ "${{ inputs.use_susfs }}" = "true" ]; then
+                echo "ERROR: KowSU does not work together with SUSFS — re-run with SUSFS off." >&2
+                exit 1
+              fi
+              ROOT_MATRIX="[$(mk_entry kowsu KowSU "$KOWSU_COMMIT")]"
+              ;;
+            "No Root")
+              ROOT_MATRIX="[$(mk_entry none NoRoot "")]"
+              ;;
+            "All (KernelSU-Next + KernelSU + BakaSU)")
+              # Fan out to all three root variants, each with its pinned commit.
+              ROOT_MATRIX="[$(mk_entry next KernelSU-Next "$NEXT_COMMIT"),$(mk_entry kernelsu KernelSU "$KERNELSU_COMMIT"),$(mk_entry bakasu BakaSU "$BAKASU_COMMIT")]"
+              ;;
+            *)
+              echo "ERROR: unknown root_flavor '${{ inputs.root_flavor }}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "root_matrix=$ROOT_MATRIX" >> "$GITHUB_OUTPUT"
+
+          # SUSFS per supported Android/kernel branch (gitlab simonpunk/susfs4ksu).
+          # Always emit the verified pinned SHA here; the SUSFS action resolves
+          # the latest branch tip per-variant when the root flavor is KernelSU-Next.
+          declare -A SUSFS_BRANCHES=(
+            [susfs_commit_android12_5_10]="gki-android12-5.10"
+            [susfs_commit_android13_5_10]="gki-android13-5.10"
+            [susfs_commit_android13_5_15]="gki-android13-5.15"
+            [susfs_commit_android14_5_15]="gki-android14-5.15"
+            [susfs_commit_android14_6_1]="gki-android14-6.1"
+            [susfs_commit_android15_6_6]="gki-android15-6.6"
+            [susfs_commit_android16_6_12]="gki-android16-6.12"
+          )
+          for key in "${!SUSFS_BRANCHES[@]}"; do
+            emit "$key" "$(pick "${PIN_SUSFS[$key]}" https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/"${SUSFS_BRANCHES[$key]}")"
+            # Per-flavor BakaSU SUSFS pin (same branch, own pin set).
+            emit "${key}_bakasu" "$(pick "${PIN_SUSFS_BAKASU[$key]}" https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/"${SUSFS_BRANCHES[$key]}")"
+            # Per-flavor SukiSU-Ultra SUSFS pin (same branch, own pin set).
+            emit "${key}_sukisu_ultra" "$(pick "${PIN_SUSFS_SUKISU_ULTRA[$key]}" https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/"${SUSFS_BRANCHES[$key]}")"
+          done
+
+          # Tracked build helpers (resolved automatically, before the run)
+          emit kernel_patches_commit "$(resolve_sha https://github.com/WildKernels/kernel_patches.git refs/heads/main)"
+          emit anykernel3_commit   "$(resolve_sha https://github.com/WildKernels/AnyKernel3.git refs/heads/gki-2.0)"
+          emit droidspaces_commit  "$(resolve_sha https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/main)"
+
+          echo "Resolved:"
+          env | grep -E '^(nomount_commit|kernelsu_commit|susfs_commit_|kernel_patches_commit|anykernel3_commit|droidspaces_commit)' | sort || true
+
+      - name: Resolve manager builds for selected root flavor(s)
+        id: manager
+        # Shared implementation for both the build pipeline (main.yml) and the
+        # APK pipeline (managers.yml): .github/actions/resolve-managers.
+        uses: ./.github/actions/resolve-managers
+        with:
+          root_flavor: ${{ inputs.root_flavor }}
+          all_flavors: next,kernelsu,bakasu
+          allow_fallback: 'true'
+          root_matrix: ${{ steps.resolve.outputs.root_matrix }}
+          next_commit: ${{ steps.resolve.outputs.next_base_commit }}
+          finasu_commit: ${{ steps.resolve.outputs.finasu_commit }}
+
+      - name: Compose requested feature set
+        id: features
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Root is optional now ('No Root' builds ship no root implementation),
+          # so SUSFS on a No Root build applies kernel-side only.
+
+          # A Release/Pre-Release ships whichever manger build(s) were resolved
+          # in the manager step above (exact match per root flavor). No root
+          # restriction applies here anymore -- KernelSU-Next, KernelSU, BakaSU,
+          # SukiSU-Ultra, KowSU, FinaSU, or 'All' are all valid release targets ('No Root'
+          # ships no manager).
+
+          F_SUSFS="${{ inputs.use_susfs }}";   F_NOMOUNT="${{ inputs.use_nomount }}"
+          F_BBG="${{ inputs.use_bbg }}";        F_NET="${{ inputs.use_net }}"
+          F_DS="${{ inputs.use_ds }}";          F_USBA="${{ inputs.use_usba }}"
+          F_NTSYNC="${{ inputs.use_ntsync }}"
+          F_PTRACE="${{ inputs.use_ptrace }}";  F_UNICODE="${{ inputs.use_unicode }}"
+          F_PERF="${{ inputs.use_perf }}"; F_MISC="${{ inputs.use_misc }}"
+          F_BPF="${{ inputs.use_bpf }}"
+
+          FEATURES=""
+          [ "$F_SUSFS" = "true" ] && FEATURES="${FEATURES}SUSFS+"
+          [ "$F_NOMOUNT" = "true" ] && FEATURES="${FEATURES}NoMount+"
+          [ "$F_BBG" = "true" ] && FEATURES="${FEATURES}BBG+"
+          [ "$F_NET" = "true" ] && FEATURES="${FEATURES}NET+"
+          [ "$F_DS" = "true" ] && FEATURES="${FEATURES}DS+"
+          [ "$F_USBA" = "true" ] && FEATURES="${FEATURES}USBA+"
+          [ "$F_NTSYNC" = "true" ] && FEATURES="${FEATURES}NTSync+"
+          [ "$F_PTRACE" = "true" ] && FEATURES="${FEATURES}Ptrace+"
+          [ "$F_UNICODE" = "true" ] && FEATURES="${FEATURES}Unicode+"
+          [ "$F_PERF" = "true" ] && FEATURES="${FEATURES}Perf+"
+          [ "$F_MISC" = "true" ] && FEATURES="${FEATURES}Misc+"
+          [ "$F_BPF" = "true" ] && FEATURES="${FEATURES}BPF+"
+          echo "feature_set=${FEATURES%+}" >> "$GITHUB_OUTPUT"
+
+  list-manager-apks:
+    needs: resolve-sources
+    if: "github.event_name == 'workflow_dispatch' && !inputs.test_release_notes && needs.resolve-sources.outputs.manager_list != ''"
+    runs-on: ubuntu-latest
+    outputs:
+      apk_list: ${{ steps.scan.outputs.apk_list }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download and scan all manager APKs
+        id: scan
+        uses: ./.github/actions/list-manager-apks
+        with:
+          manager_list: ${{ needs.resolve-sources.outputs.manager_list }}
+
+      - name: Upload all manager APKs as one cross-blob
+        uses: actions/upload-artifact@v7
+        with:
+          name: manager-apks
+          path: manager_apks/
+          if-no-files-found: warn
+
+  publish-manager-artifacts:
+    needs: list-manager-apks
+    if: "github.event_name == 'workflow_dispatch' && !inputs.test_release_notes && needs.list-manager-apks.outputs.apk_list != '[]'"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJson(needs.list-manager-apks.outputs.apk_list) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download manager cross-blob
+        uses: actions/download-artifact@v7
+        with:
+          name: manager-apks
+          path: manager_apks
+          merge-multiple: true
+
+      - name: Upload ${{ matrix.item.apk }} as its own artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.item.apk }}
+          path: manager_apks/${{ matrix.item.apk }}
+          if-no-files-found: error
+
+  build-nomount-module:
+    needs: resolve-sources
+    # NoMount is opt-in: this job only builds the LKM metamodule when the
+    # dispatch explicitly enables use_nomount.
+    if: ${{ !inputs.test_release_notes }}
+    env:
+      NOMOUNT_WANTED: ${{ inputs.use_nomount || false }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        if: env.NOMOUNT_WANTED == 'true'
+
+      - name: Clone NoMount source at pinned commit
+        id: clone
+        if: env.NOMOUNT_WANTED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT="${{ needs.resolve-sources.outputs.nomount_commit }}"
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "NoMount commit must be a full 40-character SHA." >&2
+            exit 2
+          fi
+          echo "NoMount commit: ${COMMIT}"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Build NoMount metamodule (nm only, no .ko)
+        if: env.NOMOUNT_WANTED == 'true'
+        id: buildmod
+        uses: ./.github/actions/nomount-metamodule
+        with:
+          commit: ${{ steps.clone.outputs.commit }}
+
+      - name: Name the NoMount metamodule artifact
+        id: nmname
+        if: env.NOMOUNT_WANTED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tag from the module's own metadata, plus the pinned commit, so the
+          # artifact says which NoMount it is instead of a bare name.
+          dir="${{ steps.buildmod.outputs.module_dir }}"
+          ver="$(awk -F= '/^version=/{print $2; exit}' "$dir/module.prop" 2>/dev/null || true)"
+          ver="${ver:-unknown}"
+          ver="${ver// /_}"; ver="${ver//\//_}"
+          sha="${{ steps.clone.outputs.commit }}"
+          echo "name=NoMount-Metamodule-${ver}-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "NoMount artifact: NoMount-Metamodule-${ver}-${sha:0:7}"
+
+      - name: Upload NoMount metamodule
+        if: env.NOMOUNT_WANTED == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.nmname.outputs.name }}
+          path: ${{ steps.buildmod.outputs.module_dir }}
+          if-no-files-found: error
+          compression-level: 0
+
+  build-android12-5-10:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '5.10.x-android12')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android12-5.10.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android12_5_10_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android12_5_10_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android12_5_10) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android13-5-10:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '5.10.x-android13')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android13-5.10.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android13_5_10_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android13_5_10_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android13_5_10) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android13-5-15:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '5.15.x-android13')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android13-5.15.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android13_5_15_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android13_5_15_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android13_5_15) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android14-5-15:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '5.15.x-android14')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android14-5.15.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android14_5_15_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android14_5_15_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android14_5_15) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android14-6-1:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '6.1.x-android14')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android14-6.1.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android14_6_1_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android14_6_1_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android14_6_1) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android15-6-6:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '6.6.x-android15')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android15-6.6.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android15_6_6_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android15_6_6_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android15_6_6) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android16-6-12:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '6.12.x-android16')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android16-6.12.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android16_6_12) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  build-android17-6-18:
+    needs:
+      - resolve-sources
+      - build-nomount-module
+    if: "!inputs.test_release_notes && (inputs.kernel_build_version == 'All' || inputs.kernel_build_version == '6.18.x-android17')"
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android17-6.18.json
+      feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
+      # simonpunk/susfs4ksu has no gki-android17-6.18 branch, so 6.18 uses the
+      # gki-android16-6.12 SUSFS source: KernelSU-Next resolves its latest tip
+      # (like every other KernelSU-Next family), while the other flavors use
+      # their matching 6.12 pins.
+      susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android16_6_12) }}
+      nomount_commit: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      root_flavor: ${{ matrix.root.root_flavor }}
+      root_commit: ${{ matrix.root.root_commit }}
+      variant: ${{ matrix.root.variant }}
+      anykernel3_commit: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      source_date_epoch: ${{ needs.resolve-sources.outputs.source_date_epoch }}
+      build_timestamp: ${{ needs.resolve-sources.outputs.build_timestamp }}
+      brand_name: ${{ inputs.brand_name }}
+      keep_kmi: ${{ inputs.keep_kmi || false }}
+      ack_release_month: ${{ inputs.ack_release_month || 'All' }}
+      allow_version_mismatch: ${{ inputs.allow_version_mismatch || false }}
+      page_size: ${{ inputs.page_size || '4k' }}
+    secrets: inherit
+
+  telegram-announce:
+    # Per-family mini-release digests posted into the Wild Kernels Testing
+    # forum topics (one topic per kernel branch). Skipped families (gated
+    # off by a single-family dispatch) are dropped; ran families post even
+    # when some jobs failed - the counts carry the bad news. Non-fatal by
+    # design: a Telegram outage must never fail a build.
+    #
+    # PATCH-DATE GATE (user request 2026-10-27): announce ONLY when the
+    # dispatch's ACK release month is "All" (the no-filter default) or blank.
+    # Any narrowed release month is a targeted/test build and posts nothing.
+    # GitHub string comparison is case-insensitive, so "All" matches ALL.
+    name: Telegram Announce
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.ack_release_month == '' || inputs.ack_release_month == 'All') }}
+    needs:
+      - resolve-sources
+      - build-android12-5-10
+      - build-android13-5-10
+      - build-android13-5-15
+      - build-android14-5-15
+      - build-android14-6-1
+      - build-android15-6-6
+      - build-android16-6-12
+      - build-android17-6-18
+    runs-on: ubuntu-latest
+    env:
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Release-only group: gets one combined "new release" card, ONLY on
+      # real Release dispatches (user request 2026-10-15). Chat id + forum
+      # topic id - edit here to re-route.
+      TG_TEST_CHAT: "-1002358137390"
+      TG_TEST_TOPIC: "245705"
+      # Component pins for the card's Root/Features block (release-notes
+      # parity). Empty on a failed resolve-sources - the digest degrades.
+      NOMOUNT_COMMIT: ${{ needs.resolve-sources.outputs.nomount_commit }}
+      KERNEL_PATCHES_COMMIT: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+      DROIDSPACES_COMMIT: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+      SUSFS_ANDROID12_5_10: ${{ needs.resolve-sources.outputs.susfs_commit_android12_5_10 }}
+      SUSFS_ANDROID13_5_10: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_10 }}
+      SUSFS_ANDROID13_5_15: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_15 }}
+      SUSFS_ANDROID14_5_15: ${{ needs.resolve-sources.outputs.susfs_commit_android14_5_15 }}
+      SUSFS_ANDROID14_6_1: ${{ needs.resolve-sources.outputs.susfs_commit_android14_6_1 }}
+      SUSFS_ANDROID15_6_6: ${{ needs.resolve-sources.outputs.susfs_commit_android15_6_6 }}
+      SUSFS_ANDROID16_6_12: ${{ needs.resolve-sources.outputs.susfs_commit_android16_6_12 }}
+      # The run's ACTUAL feature set (resolve-sources composes it from the
+      # dispatch toggles) - the card lists exactly what was built, one line
+      # per feature. Empty on resolve failure = the features section is
+      # skipped, cards still post.
+      DIGEST_FEATURES: ${{ needs.resolve-sources.outputs.feature_set }}
+      # release_type dispatch input ("CI"/"Pre-Release"/"Release"): the
+      # digest cards carry the testing/flash warning unless this is "Release".
+      RELEASE_TYPE: ${{ inputs.release_type }}
+      # Local Bot API 10.x server (rich cards: real tables, styled button
+      # rows, expandable quotes). Optional - without these secrets the job
+      # falls back to the cloud API and the plain HTML cards.
+      TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+      TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start local Telegram Bot API server (rich messages)
+        if: ${{ env.TG_API_ID != '' && env.TG_API_HASH != '' }}
+        run: |
+          # A bot token can be logged into only ONE bot-api server at a
+          # time. Once this container logs the bot in, every send in this
+          # job MUST go through it (cloud api.telegram.org would 401).
+          docker run -d --name tg-bot-api -p 8081:8081 \
+            -e TELEGRAM_API_ID="${TG_API_ID}" \
+            -e TELEGRAM_API_HASH="${TG_API_HASH}" \
+            -e TELEGRAM_LOCAL=true \
+            aiogram/telegram-bot-api:latest > /dev/null 2>&1 || true
+          for _attempt in $(seq 1 20); do
+            if curl -sf --max-time 5 "http://localhost:8081/bot${TG_TOKEN}/getMe" > /dev/null 2>&1; then
+              echo "TG_API=http://localhost:8081" >> "$GITHUB_ENV"
+              echo "Local Bot API server up - rich sendRichMessage cards enabled."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "WARN: local Bot API server did not come up; falling back to the cloud API (plain HTML cards)."
+
+      # --- BuildInfo-first digest input --------------------------------------
+      # The BuildInfo artifacts every successful leg ALREADY uploads carry
+      # everything the digest needs (kmi, root id/commit, kernel artifact
+      # id inside artifact_url). The announce downloads them with
+      # actions/download-artifact (runtime artifact service - not the REST
+      # jobs listing, which 502/504s on 600+ job runs) and assembles the
+      # digest input from them. Zero new artifacts. If a family failed /
+      # was cancelled (or no BuildInfo exists), the assembler exits 3 and
+      # the Post step falls back to the old REST fetch for the full
+      # picture with per-leg failure marks.
+      - name: Download BuildInfo artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: '*-BuildInfo'
+          path: /tmp/buildinfo
+
+      - name: Assemble digest input from BuildInfo
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FR_1: ${{ needs.build-android12-5-10.result }}
+          FR_2: ${{ needs.build-android13-5-10.result }}
+          FR_3: ${{ needs.build-android13-5-15.result }}
+          FR_4: ${{ needs.build-android14-5-15.result }}
+          FR_5: ${{ needs.build-android14-6-1.result }}
+          FR_6: ${{ needs.build-android15-6-6.result }}
+          FR_7: ${{ needs.build-android16-6-12.result }}
+          FR_8: ${{ needs.build-android17-6-18.result }}
+        run: |
+          set -uo pipefail
+          results="build-android12-5-10=$FR_1,build-android13-5-10=$FR_2,build-android13-5-15=$FR_3,build-android14-5-15=$FR_4,build-android14-6-1=$FR_5,build-android15-6-6=$FR_6,build-android16-6-12=$FR_7,build-android17-6-18=$FR_8"
+          if python3 .github/scripts/assemble_digest_input.py \
+              --buildinfo-dir /tmp/buildinfo \
+              --family-results "$results" \
+              --jobs-out /tmp/jobs.json \
+              --artifacts-out /tmp/artifacts.json; then
+            echo "DIGEST_SOURCE=buildinfo" >> "$GITHUB_ENV"
+            echo "Digest input assembled from BuildInfo artifacts (no jobs API calls)."
+            # Manager deep-links: manager APK artifacts are parent-run
+            # artifacts uploaded last, so one LIGHT listing page holds
+            # them. Failure here only drops manager buttons, not the post.
+            if gh api \
+              "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100&page=1" \
+              > /tmp/artifacts_p1.json 2>/dev/null; then
+              jq -s '[.[0].artifacts[]? | {name, id}]' /tmp/artifacts_p1.json > /tmp/mgr.json
+              if [ -s /tmp/mgr.json ] && [ "$(jq length /tmp/mgr.json)" -gt 0 ]; then
+                jq -s '.[0] + .[1] | unique_by(.name)' \
+                  /tmp/artifacts.json /tmp/mgr.json > /tmp/artifacts.merged.json \
+                  && mv /tmp/artifacts.merged.json /tmp/artifacts.json \
+                  && echo "merged $(jq length /tmp/mgr.json) listing-page artifacts (manager links)."
+              fi
+            else
+              echo "WARN: manager artifacts page fetch failed; posting without manager deep-links."
+            fi
+          else
+            echo "DIGEST_SOURCE=api" >> "$GITHUB_ENV"
+            echo "BuildInfo input unusable; will fall back to the jobs API fetch."
+          fi
+
+      - name: Post per-family digests to Telegram topics
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Dispatch "ACK release month" input. The job-level if: already gates
+          # non-All values; this re-checks so a future edit to that gate
+          # can never leak a targeted patch-date build into the groups.
+          ACK_RELEASE_MONTH: ${{ inputs.ack_release_month }}
+        run: |
+          set -uo pipefail
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set; skipping announce."
+            exit 0
+          fi
+          # ACK-release-month gate: announce only for the no-filter build (ACK release month
+          # "All", any casing, or blank). Narrowed release months are test builds.
+          case "$(printf '%s' "${ACK_RELEASE_MONTH:-All}" | tr '[:upper:]' '[:lower:]')" in
+            all|"") : ;;
+            *)
+              echo "ACK release month '${ACK_RELEASE_MONTH}' is not All - targeted build, skipping Telegram announce."
+              exit 0
+              ;;
+          esac
+          RUN_ID="${{ github.run_id }}"
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${RUN_ID}"
+          NIGHTLY_URL="https://nightly.link/${{ github.repository }}/actions/runs/${RUN_ID}"
+          if [ "${DIGEST_SOURCE:-api}" != "buildinfo" ]; then
+          # Collect every page of the run's jobs (large runs exceed one page).
+          # Page-by-page with per-page retries: a monolithic `gh api
+          # --paginate` 504s on 600+ job runs and used to exit 0 silently -
+          # run 38376968944 posted NOTHING despite green families. Keep the
+          # concatenated-pages format the digest parser already tolerates.
+          : > /tmp/jobs.json
+          for page in $(seq 1 12); do
+            got=""
+            for try in 1 2 3 4 5 6 7 8; do
+              if gh api \
+                "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs?per_page=100&page=${page}" \
+                > /tmp/jobs_page.json; then got=1; break; fi
+              echo "WARN: jobs page ${page} fetch attempt ${try} failed; retrying in $((try*30))s"
+              sleep $((try*30))
+            done
+            if [ -z "$got" ]; then
+              if [ "$page" -gt 1 ]; then
+                echo "jobs fetch still failing at page ${page}; posting with partial job data (pages 1-$((page-1)))"
+                break
+              fi
+              echo "jobs fetch failed; no job data at all; skipping announce"
+              exit 0
+            fi
+            cat /tmp/jobs_page.json >> /tmp/jobs.json
+            n=$(jq '.jobs | length' /tmp/jobs_page.json)
+            [ "$n" -lt 100 ] && break
+          done
+          gh api --paginate \
+            "repos/${{ github.repository }}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
+            > /tmp/artifacts.json || true
+          fi
+          # No kernels built -> nothing to announce. The gate is the
+          # artifact list: zero AnyKernel3 zips means every build failed
+          # (or nothing ran), and a card that only says "it all failed"
+          # is noise. A missing/unparseable artifact list still announces
+          # (old behavior) rather than silently dropping good builds.
+          # Accepts both shapes: gh api --paginate page objects
+          # ([{artifacts: [...]}, ...]) and the records-assembled flat
+          # array of artifact dicts ([{name, id}, ...]).
+          if [ -s /tmp/artifacts.json ] \
+             && AK3_COUNT=$(jq -s '[.[] | if type == "object" and has("artifacts") then .artifacts[]? elif type == "array" then .[] else . end | select(((.name // "") | contains("AnyKernel3")))] | length' /tmp/artifacts.json 2>/dev/null) \
+             && [ "${AK3_COUNT:-0}" -eq 0 ]; then
+            echo "No AnyKernel3 artifacts in this run - no kernels built; skipping Telegram announce."
+            exit 0
+          fi
+          python3 .github/scripts/telegram_digest.py \
+            --run-id "$RUN_ID" \
+            --branch "${{ github.ref_name }}" \
+            --event "${{ github.event_name }}" \
+            --run-url "$RUN_URL" \
+            --nightly-url "$NIGHTLY_URL" \
+            --chat-id "$TG_CHAT" \
+            --test-chat "$TG_TEST_CHAT" \
+            --test-topic "$TG_TEST_TOPIC" \
+            --artifacts-file /tmp/artifacts.json \
+            < /tmp/jobs.json > /tmp/digest.out
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "digest build failed (rc=$rc); skipping announce"
+            exit 0
+          fi
+          sent=0
+          FAMILY_LINKS=""
+          FAMILY_BTN_ROWS=""
+          RICH_BTN_ROWS=""
+          while IFS= read -r -d $'\x1e' rec; do
+            [ -z "$rec" ] && continue
+            chat="${rec%%$'\t'*}"; rest="${rec#*$'\t'}"
+            topic="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+            famname="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+            rich_md="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+            html_msg="${rest%%$'\t'*}"
+            buttons="${rest#*$'\t'}"
+            RESP=""
+            if [ -n "${TG_API:-}" ]; then
+              # Rich path (Bot API 10.x sendRichMessage on the local server):
+              # tables, styled button rows, expandable quotes.
+              BODY=$(jq -nc --arg chat "$chat" --arg topic "$topic" --arg md "$rich_md" \
+                '{chat_id: ($chat|tonumber? // $chat),
+                  message_thread_id: ($topic|tonumber? // $topic),
+                  rich_message: {markdown: $md}}')
+              RESP=$(curl -s --max-time 60 \
+                "${TG_API}/bot${TG_TOKEN}/sendRichMessage" \
+                -H 'Content-Type: application/json' -d "$BODY")
+              if ! printf '%s' "$RESP" | jq -e '.ok' > /dev/null 2>&1; then
+                echo "WARN: sendRichMessage to chat ${chat} topic ${topic} failed: $(printf '%s' "$RESP" | head -c 300)"
+                RESP=""
+              fi
+            fi
+            if [ -z "$RESP" ]; then
+              # Cloud fallback: plain HTML card + inline keyboard.
+              MK=( )
+              [ -n "$buttons" ] && MK=(--data-urlencode "reply_markup=${buttons}")
+              RESP=$(curl -sf --max-time 30 \
+                "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${chat}" \
+                --data-urlencode "message_thread_id=${topic}" \
+                --data-urlencode "parse_mode=HTML" \
+                --data-urlencode "disable_web_page_preview=true" \
+                --data-urlencode "text=${html_msg}" \
+                "${MK[@]}") \
+                || { echo "WARN: telegram send to chat ${chat} topic ${topic} failed: $(printf '%s' "${RESP:-}" | head -c 300)"; continue; }
+            fi
+            sent=$((sent + 1))
+            MID=$(printf '%s' "$RESP" | jq -r '.result.message_id // empty' 2>/dev/null)
+            # Remember the in-group t.me link for the combined testing card
+            TME_USER=$(printf '%s' "$RESP" | jq -r '.result.chat.username // empty' 2>/dev/null)
+            if [ -n "$MID" ] && [ -n "$TME_USER" ]; then
+              TME_URL="https://t.me/${TME_USER}/${topic}/${MID}"
+              FAMILY_LINKS="${FAMILY_LINKS}<li><a href=\"${TME_URL}\">${famname}</a></li>"
+              # One button row per family card, for the combined card
+              # (JSON for the cloud path, rich markup for the rich path).
+              ROW=$(jq -nc --arg t "🔨 ${famname}" --arg u "${TME_URL}" \
+                '[{text:$t,url:$u}]' 2>/dev/null || true)
+              [ -n "$ROW" ] && FAMILY_BTN_ROWS="${FAMILY_BTN_ROWS}${ROW},"
+              RICH_BTN_ROWS="${RICH_BTN_ROWS}<tg-button-row><tg-button type=\"url\" style=\"primary\" url=\"${TME_URL}\">🔨 ${famname}</tg-button></tg-button-row>"$'\n'
+            fi
+            # Pin the digest in its topic so the latest build stays on top.
+            if [ -n "$MID" ]; then
+              curl -sf --max-time 30 \
+                "${TG_API:-https://api.telegram.org}/bot${TG_TOKEN}/pinChatMessage" \
+                -d "chat_id=${chat}" -d "message_id=${MID}" \
+                -d "disable_notification=true" > /dev/null \
+                || echo "WARN: could not pin in chat ${chat} topic ${topic} (needs pin permission)"
+            fi
+          done < /tmp/digest.out
+
+          # Combined release card: one message in the release group
+          # linking each family's digest post in the announcement group,
+          # with a t.me button row per family + the all-artifacts button.
+          # RELEASE-ONLY (user request 2026-10-15): this group hears about
+          # a build only when release_type == "Release" - testing, CI,
+          # pre-release builds post nothing here (the per-family
+          # topic cards in the announcement group still post every run).
+          if [ "${RELEASE_TYPE}" = "Release" ] && [ -n "$TG_TEST_CHAT" ] && [ -n "$TG_TEST_TOPIC" ] && [ -n "$FAMILY_LINKS" ]; then
+            # Release-only card: no testing warning is ever shown here.
+            ALL_ROW=$(jq -nc --arg u "${NIGHTLY_URL}" \
+              '[{text:"📦 All artifacts",url:$u}]' 2>/dev/null || true)
+            TEST_BTN_ROWS="${FAMILY_BTN_ROWS}${ALL_ROW}"
+            TRESP=""
+            if [ -n "${TG_API:-}" ]; then
+              # Rich combined card (same dialect as the family cards).
+              RICH_ALL="<tg-button-row><tg-button type=\"url\" style=\"success\" url=\"${NIGHTLY_URL}\">📦 All artifacts</tg-button></tg-button-row>"
+              RICH_MSG=$(printf '# 👋 New Release\n\n**Wild Kernels** — %s\n\nRun: [#%s](%s)\n\n%s\n\n%s' \
+                "${{ github.ref_name }}" "${RUN_ID}" "${RUN_URL}" \
+                "${RICH_BTN_ROWS}" "${RICH_ALL}")
+              TBODY=$(jq -nc --arg chat "$TG_TEST_CHAT" --arg topic "$TG_TEST_TOPIC" --arg md "$RICH_MSG" \
+                '{chat_id: ($chat|tonumber? // $chat),
+                  message_thread_id: ($topic|tonumber? // $topic),
+                  rich_message: {markdown: $md}}')
+              TRESP=$(curl -s --max-time 60 \
+                "${TG_API}/bot${TG_TOKEN}/sendRichMessage" \
+                -H 'Content-Type: application/json' -d "$TBODY")
+              if ! printf '%s' "$TRESP" | jq -e '.ok' > /dev/null 2>&1; then
+                echo "WARN: rich combined card failed: $(printf '%s' "$TRESP" | head -c 300)"
+                TRESP=""
+              fi
+            fi
+            if [ -z "$TRESP" ]; then
+              COMBINED=$(printf '%s' \
+                "👋 <b>Hello, new release here:</b><br>🔨 <b>Wild Kernels</b> — <code>${{ github.ref_name }}</code><br><b>Run</b>: <a href=\"${RUN_URL}\">#${RUN_ID}</a><br><ul>${FAMILY_LINKS}</ul>")
+              MK=( )
+              if [ -n "$TEST_BTN_ROWS" ]; then
+                TEST_BUTTONS=$(jq -nc --argjson rows "[${TEST_BTN_ROWS%,}]" \
+                  '{inline_keyboard:$rows}' 2>/dev/null || true)
+                [ -n "$TEST_BUTTONS" ] && MK=(--data-urlencode "reply_markup=${TEST_BUTTONS}")
+              fi
+              TRESP=$(curl -sf --max-time 30 \
+                "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${TG_TEST_CHAT}" \
+                --data-urlencode "message_thread_id=${TG_TEST_TOPIC}" \
+                --data-urlencode "parse_mode=HTML" \
+                --data-urlencode "disable_web_page_preview=true" \
+                --data-urlencode "text=${COMBINED}" \
+                "${MK[@]}") \
+                || echo "WARN: combined testing card send failed"
+            fi
+            TMID=$(printf '%s' "${TRESP:-}" | jq -r '.result.message_id // empty' 2>/dev/null)
+            if [ -n "$TMID" ]; then
+              curl -sf --max-time 30 \
+                "${TG_API:-https://api.telegram.org}/bot${TG_TOKEN}/pinChatMessage" \
+                -d "chat_id=${TG_TEST_CHAT}" -d "message_id=${TMID}" \
+                -d "disable_notification=true" > /dev/null \
+                || echo "WARN: could not pin in the release group (needs pin permission)"
+            fi
+            sent=$((sent + 1))
+          else
+            echo "combined release card skipped (RELEASE_TYPE='${RELEASE_TYPE:-}' - release-only group)"
+          fi
+          echo "announced ${sent} message(s)"
+
+  rej:
+    if: "github.event_name == 'workflow_dispatch' && !inputs.test_release_notes && always()"
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    needs:
+      - build-android12-5-10
+      - build-android13-5-10
+      - build-android13-5-15
+      - build-android14-5-15
+      - build-android14-6-1
+      - build-android15-6-6
+      - build-android16-6-12
+      - build-android17-6-18
+
+    steps:
+      - name: Download Misc Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: ./downloaded-artifacts
+          pattern: "*-Rejects"
+          merge-multiple: false
+
+      - name: Process Reject Artifacts
+        run: |
+          mkdir -p aio-rejects
+
+          # Iterate over Rejects artifacts in downloaded-artifacts
+          for dir in ./downloaded-artifacts/*-Rejects; do
+              [ -d "$dir" ] || continue
+
+              dirname=$(basename "$dir")
+              original_name=${dirname%-Rejects}
+              source_dir="$dir"
+
+              if [ -d "$dir/patch-rejects" ]; then
+                source_dir="$dir/patch-rejects"
+              fi
+
+              mapfile -t rej_files < <(find "$source_dir" -type f -name '*.rej' | sort)
+              filtered_rej_files=()
+              for rej_file in "${rej_files[@]}"; do
+                rel_rej="${rej_file#"$source_dir"/}"
+                rel_name="$(basename "$rel_rej")"
+                if [ "$rel_rej" = "common/mm/rmap.c.rej" ] || [ "$rel_name" = "i2c-nomadik.c.rej" ]; then
+                  echo "Skipping $rel_rej because it is an ignored reject file"
+                  continue
+                fi
+                filtered_rej_files+=("$rej_file")
+              done
+
+              if [ "${#filtered_rej_files[@]}" -eq 0 ]; then
+                echo "Skipping $dirname because it only contains ignored reject files"
+                continue
+              fi
+
+              mkdir -p "aio-rejects/$original_name"
+
+              if [ -d "$dir/patch-rejects" ]; then
+                cp -r "$dir/patch-rejects/." "aio-rejects/$original_name/"
+              else
+                cp -r "$dir/." "aio-rejects/$original_name/"
+              fi
+
+              find "aio-rejects/$original_name" -type f -name 'i2c-nomadik.c.rej' -delete
+          done
+
+          if [ -n "$(find aio-rejects -mindepth 1 -print -quit)" ]; then
+              cd aio-rejects
+              zip -r -q -9 ../AIO-REJ.zip .
+              cd ..
+              # One summary, only when rejects exist: a green run needs no note,
+              # and when something did reject this is the list to look at.
+              {
+                echo "### Rejects"
+                echo ""
+                echo "| kernel | file |"
+                echo "|---|---|"
+                find aio-rejects -type f -name '*.rej' | LC_ALL=C sort | while read -r f; do
+                  rel="${f#aio-rejects/}"
+                  echo "| ${rel%%/*} | \`${rel#*/}\` |"
+                done
+              } >> "$GITHUB_STEP_SUMMARY"
+          else
+              echo "No rejects found to upload."
+          fi
+
+      - name: Upload AIO-REJ Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AIO-REJ
+          path: AIO-REJ.zip
+          # A run with zero rejects is the normal, healthy case: the collector
+          # only writes the zip when it finds something, so a missing file is
+          # not a failure worth an annotation on every green build.
+          if-no-files-found: ignore
+
+  release:
+    runs-on: ubuntu-latest
+    # always() so a skipped sibling doesn't cascade: on a single-family
+    # dispatch the other six build jobs skip, and a skipped need skips
+    # this job too, making Pre-Release/Release unreachable outside a
+    # full 7-family run. The contains() checks keep a genuinely failed
+    # or cancelled build from publishing. needs.* rather than a per-job
+    # list so a new family doesn't need editing here.
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.test_release_notes &&
+      (inputs.release_type == 'Pre-Release' || inputs.release_type == 'Release') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    permissions:
+      contents: write
+    needs:
+      - resolve-sources
+      - build-android12-5-10
+      - build-android13-5-10
+      - build-android13-5-15
+      - build-android14-5-15
+      - build-android14-6-1
+      - build-android15-6-6
+      - build-android16-6-12
+      - build-android17-6-18
+      - build-nomount-module
+      - publish-manager-artifacts
+      - notes-preview
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate Selected Builds
+        run: |
+          set -euo pipefail
+
+          failed=0
+          current_type="${{ inputs.kernel_build_version }}"
+
+          check_selected() {
+            local target="$1"
+            local job_name="$2"
+            local result="$3"
+            
+            if [[ "${current_type,,}" == "all" || "$current_type" == "$target" ]]; then
+              if [[ "$result" != "success" ]]; then
+                echo "Required job $job_name did not succeed (result: $result)"
+                failed=1
+              fi
+            fi
+          }
+
+          check_selected "5.10.x-android12" "build-android12-5-10" "${{ needs.build-android12-5-10.result }}"
+          check_selected "5.10.x-android13" "build-android13-5-10" "${{ needs.build-android13-5-10.result }}"
+          check_selected "5.15.x-android13" "build-android13-5-15" "${{ needs.build-android13-5-15.result }}"
+          check_selected "5.15.x-android14" "build-android14-5-15" "${{ needs.build-android14-5-15.result }}"
+          check_selected "6.1.x-android14" "build-android14-6-1" "${{ needs.build-android14-6-1.result }}"
+          check_selected "6.6.x-android15" "build-android15-6-6" "${{ needs.build-android15-6-6.result }}"
+          check_selected "6.12.x-android16" "build-android16-6-12" "${{ needs.build-android16-6-12.result }}"
+          check_selected "6.18.x-android17" "build-android17-6-18" "${{ needs.build-android17-6-18.result }}"
+
+          if [[ "$failed" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Free Disk Space
+        uses: endersonmenezes/free-disk-space@v4 # Use @main for latest, @v3 for stable
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox postgresql* temurin-* *llvm* mysql* dotnet-sdk-*"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          rm_cmd: "rmz" # Use 'rmz' for faster deletion (default: 'rm')
+          rmz_version: "3.2.0" # Required when rm_cmd is 'rmz'
+          testing: false
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Generate New Tag
+        id: tag
+        if: inputs.release_type != 'CI'
+        run: |
+          mapfile -t RELEASE_TAGS < <(gh api --paginate "repos/${{ github.repository }}/tags?per_page=100" --jq '.[].name' 2>/dev/null | grep -E '^r[0-9]+$' || true)
+
+          LATEST_REV=0
+          for TAG in "${RELEASE_TAGS[@]}"; do
+            REV="${TAG#r}"
+            if [[ "$REV" =~ ^[0-9]+$ && "$REV" -gt "$LATEST_REV" ]]; then
+              LATEST_REV="$REV"
+            fi
+          done
+
+          if [[ "$LATEST_REV" -gt 0 ]]; then
+            NEW_TAG="r$((LATEST_REV + 1))"
+          else
+            NEW_TAG="r1"
+          fi
+
+          if [[ ${#RELEASE_TAGS[@]} -gt 0 ]]; then
+            echo "Latest r-tag: r${LATEST_REV}"
+          else
+            echo "No existing r-tags found; starting at r1"
+          fi
+          echo "New tag: $NEW_TAG"
+          echo "NEW_TAG=${NEW_TAG}" >> "$GITHUB_ENV"
+          echo "new_tag=$NEW_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Set Release Title
+        id: release_meta
+        run: |
+          set -euo pipefail
+
+          # Format release title: convert rN -> Release N
+          if [[ "${NEW_TAG}" =~ ^r([0-9]+)$ ]]; then
+            REV_NUM="${BASH_REMATCH[1]}"
+            release_title="Release ${REV_NUM}"
+          else
+            release_title="Release ${NEW_TAG}"
+          fi
+
+          echo "release_title=$release_title" >> "$GITHUB_OUTPUT"
+
+      - name: Download release notes (single source)
+        uses: actions/download-artifact@v7
+        with:
+          name: release-notes-preview
+          path: .
+
+      - name: Verify release body is populated
+        run: |
+          set -euo pipefail
+          # resolve-sources outputs silently expand to empty when the job
+          # lacks it in `needs` (r20 shipped with _n/a_ everywhere). Fail
+          # fast instead of publishing thin notes.
+          if grep -q '_n/a_' release_body.md; then
+            echo "ERROR: release_body.md contains unresolved _n/a_ entries:" >&2
+            grep '_n/a_' release_body.md >&2
+            exit 1
+          fi
+          if ! grep -qE "\[\`[0-9a-f]{7}\`\]" release_body.md; then
+            echo "ERROR: release_body.md has no commit links" >&2
+            exit 1
+          fi
+          echo "Release body OK ($(wc -l < release_body.md) lines)"
+
+      - name: Download Manager APK zips
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets/manager
+          pattern: "*.apk"
+          merge-multiple: true
+
+      # NOTE: one download-artifact step per kernel family. A single
+      # pattern ('*-AnyKernel3') silently truncates: run 34015449465
+      # downloaded only 495/591 artifacts, so r20 shipped 500/596 assets.
+      - name: Download AnyKernel3 (5.10 android12)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "5.10.*-android12-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (5.10 android13)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "5.10.*-android13-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (5.15 android13)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "5.15.*-android13-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (5.15 android14)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "5.15.*-android14-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (6.1 android14)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "6.1.*-android14-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (6.6 android15)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "6.6.*-android15-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Download AnyKernel3 (6.12 android16)
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "6.12.*-android16-*-AnyKernel3"
+          merge-multiple: false
+
+      - name: Verify all AnyKernel3 artifacts downloaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # Page the artifact list explicitly rather than with --paginate. On a
+          # run this large --paginate has been observed to stop early (1129 of
+          # 1229 artifacts), which silently undercounts the target.
+          names=$(mktemp)
+          for page in $(seq 1 50); do
+            batch=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100&page=${page}" \
+              --jq '.artifacts[].name' || true)
+            [ -z "$batch" ] && break
+            printf '%s\n' "$batch" >> "$names"
+            count=$(printf '%s\n' "$batch" | grep -c . || true)
+            [ "$count" -lt 100 ] && break
+          done
+
+          expected=$(grep -c '\-AnyKernel3$' "$names" || true)
+
+          # download-artifact matches patterns server-side and, on a run with
+          # ~1200 artifacts, silently skipped some while still reporting success
+          # (run 36828639322: 496 of 609). Re-fetch anything it missed straight
+          # from the API so a pattern-matching miss cannot produce a short
+          # release.
+          missing=0
+          while IFS= read -r name; do
+            [ -z "$name" ] && continue
+            if [ ! -d "release-assets/${name}" ]; then
+              echo "Re-fetching missed artifact: $name"
+              # The artifacts endpoint returns {"total_count":N,"artifacts":[...]},
+              # NOT a bare array: '.[0]' threw "expected an array but got: object"
+              # on every call, which is what made run 40835740313 record 139
+              # re-fetch failures and abort the release with 482 of 621 downloaded.
+              # Download through gh (not bare curl): the archive URL needs auth.
+              artifact_id=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=${name}" \
+                --jq '.artifacts[0].id // empty' || true)
+              if [ -z "$artifact_id" ] \
+                || ! gh api "repos/${{ github.repository }}/actions/artifacts/${artifact_id}/zip" > "release-assets/${name}.zip" 2>/dev/null; then
+                echo "ERROR: failed to re-fetch $name" >&2
+                missing=$((missing + 1))
+              else
+                mkdir -p "release-assets/${name}" && unzip -q -o "release-assets/${name}.zip" -d "release-assets/${name}"
+                rm -f "release-assets/${name}.zip"
+              fi
+            fi
+          done < <(grep '\-AnyKernel3$' "$names" || true)
+          rm -f "$names"
+
+          got=$(find release-assets -maxdepth 1 -type d -name "*-AnyKernel3" 2>/dev/null | wc -l)
+          echo "AnyKernel3 artifacts in run: $expected, downloaded: $got, unrecoverable: $missing"
+          if [ "$missing" -ne 0 ]; then
+            echo "ERROR: $missing AnyKernel3 artifacts could not be downloaded" >&2
+            exit 1
+          fi
+          if [ "$got" -ne "$expected" ]; then
+            echo "ERROR: downloaded $got of $expected AnyKernel3 artifacts" >&2
+            exit 1
+          fi
+
+      - name: Download NoMount metamodule
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: "*NoMount-Metamodule*"
+          merge-multiple: false
+
+      - name: Zip AnyKernel3 for Release
+        run: |
+          set -e
+          shopt -s nullglob
+
+          for dir in release-assets/*-AnyKernel3; do
+            zip_name="${dir}.zip"
+            rm -f "$zip_name"
+            cd "$dir"
+            zip -r -q -9 "../$(basename "$zip_name")" .
+            cd - >/dev/null
+          done
+
+      - name: Zip NoMount Metamodule for Release
+        run: |
+          set -e
+          shopt -s nullglob
+
+          # The artifact dir is versioned (NoMount-Metamodule-v2.4.0-<sha>), so
+          # match with a trailing * - the old exact-suffix glob never matched and
+          # left no zip for the verify step (run 50740647971).
+          for dir in release-assets/*NoMount-Metamodule*; do
+            [ -d "$dir" ] || continue
+            zip_name="${dir}.zip"
+            rm -f "$zip_name"
+            cd "$dir"
+            zip -r -q -9 "../$(basename "$zip_name")" .
+            cd - >/dev/null
+          done
+
+      - name: Verify NoMount metamodule zip
+        if: inputs.use_nomount
+        run: |
+          set -euo pipefail
+          # The metamodule silently missed r20 (artifact built fine, no zip
+          # on the release). Fail loud instead of shipping without it.
+          if ! ls release-assets/NoMount-Metamodule*.zip >/dev/null 2>&1; then
+            echo "ERROR: use_nomount is true but no release-assets/NoMount-Metamodule*.zip is present" >&2
+            ls release-assets/ >&2
+            exit 1
+          fi
+          echo "NoMount metamodule zip OK"
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.tag.outputs.new_tag }}
+          RELEASE_TITLE: ${{ steps.release_meta.outputs.release_title }}
+          IS_PRERELEASE: ${{ inputs.release_type == 'Pre-Release' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+
+          # Collect assets first so a glob miss fails fast instead of mid-release.
+          files=(release-assets/**/*.zip release-assets/**/*.apk release-assets/**/*-boot*.img)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          echo "Uploading ${#files[@]} assets one at a time..."
+
+          # The release may already exist (partial upload from a retried run,
+          # or a concurrent run that computed the same tag). Refresh its notes
+          # so a re-run heals stale bodies instead of leaving them behind.
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists — refreshing notes and uploading into it."
+            gh release edit "$TAG_NAME" --notes-file release_body.md
+          else
+            create_args=(--title "$RELEASE_TITLE" --notes-file release_body.md)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" "${create_args[@]}"
+          fi
+
+          # Sequential uploads: one asset at a time with per-file retries.
+          # (The previous single-step bulk upload fired ~500 concurrent
+          # uploads and got the runner killed twice at the same point.)
+          failed=0
+          for f in "${files[@]}"; do
+            ok=false
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG_NAME" "$f" --clobber; then
+                ok=true
+                break
+              fi
+              echo "Attempt $attempt/3 failed for: $f" >&2
+              if [ "$attempt" -lt 3 ]; then
+                sleep 10
+              fi
+            done
+            if [ "$ok" = false ]; then
+              echo "ERROR: giving up on $f" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  notes-preview:
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: [resolve-sources, build-android12-5-10, build-android13-5-10, build-android13-5-15, build-android14-5-15, build-android14-6-1, build-android15-6-6, build-android16-6-12, build-android17-6-18]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Render release notes preview (always)
+        # Renderer lives in .github/scripts (extracted out of this workflow).
+        uses: ./.github/actions/release-notes-preview
+        with:
+          mode: kernel
+        env:
+          ROOT_FLAVOR: ${{ inputs.root_flavor }}
+          MANAGER_LIST: ${{ needs.resolve-sources.outputs.manager_list }}
+          ROOT_MATRIX: ${{ needs.resolve-sources.outputs.root_matrix }}
+          USE_SUSFS: ${{ inputs.use_susfs || false }}
+          USE_NOMOUNT: ${{ inputs.use_nomount || false }}
+          USE_BBG: ${{ inputs.use_bbg || false }}
+          USE_DS: ${{ inputs.use_ds || false }}
+          USE_NET: ${{ inputs.use_net || false }}
+          USE_NTSYNC: ${{ inputs.use_ntsync || false }}
+          USE_PTRACE: ${{ inputs.use_ptrace || false }}
+          USE_UNICODE: ${{ inputs.use_unicode || false }}
+          # The BPF stack is a real build step again (see build.yml), so drive the
+          # feature line from the feature set the build actually ran with. Hard
+          # coding this to 'true' is what made r23's notes claim "disabled" on
+          # every family while doing the opposite of what users need to know:
+          # 5.15+ has BTF/eBPF/FUSE-BPF from stock gki_defconfig either way.
+          USE_BPF: ${{ contains(needs.resolve-sources.outputs.feature_set, 'BPF') }}
+          USE_PERF: ${{ inputs.use_perf || false }}
+          USE_USBA: ${{ contains(needs.resolve-sources.outputs.feature_set, 'USBA') }}
+          USBA_COMMIT: ${{ needs.resolve-sources.outputs.usba_commit }}
+          PAGE_SIZE: ${{ inputs.page_size || '4k' }}
+          KERNEL_BUILD_VERSION: ${{ inputs.kernel_build_version || 'All' }}
+          # The Root table derives each manager version from the commits API;
+          # without a token that probe is anonymous and gets rate limited, which
+          # silently blanked every version in run 43959326934.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOMOUNT_COMMIT: ${{ needs.resolve-sources.outputs.nomount_commit }}
+          KSU_COMMIT: ${{ needs.resolve-sources.outputs.ksu_commit }}
+          BAKASU_COMMIT: ${{ needs.resolve-sources.outputs.bakasu_commit }}
+          SUKISU_ULTRA_COMMIT: ${{ needs.resolve-sources.outputs.sukisu_ultra_commit }}
+          FINASU_COMMIT: ${{ needs.resolve-sources.outputs.finasu_commit }}
+          KOWSU_COMMIT: ${{ needs.resolve-sources.outputs.kowsu_commit }}
+          KERNELSU_COMMIT: ${{ needs.resolve-sources.outputs.kernelsu_commit }}
+          KERNEL_PATCHES_COMMIT: ${{ needs.resolve-sources.outputs.kernel_patches_commit }}
+          ANYKERNEL3_COMMIT: ${{ needs.resolve-sources.outputs.anykernel3_commit }}
+          DROIDSPACES_COMMIT: ${{ needs.resolve-sources.outputs.droidspaces_commit }}
+          SUSFS_ANDROID12_5_10: ${{ needs.resolve-sources.outputs.susfs_commit_android12_5_10 }}
+          SUSFS_ANDROID13_5_10: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_10 }}
+          SUSFS_ANDROID13_5_15: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_15 }}
+          SUSFS_ANDROID14_5_15: ${{ needs.resolve-sources.outputs.susfs_commit_android14_5_15 }}
+          SUSFS_ANDROID14_6_1: ${{ needs.resolve-sources.outputs.susfs_commit_android14_6_1 }}
+          SUSFS_ANDROID15_6_6: ${{ needs.resolve-sources.outputs.susfs_commit_android15_6_6 }}
+          SUSFS_ANDROID16_6_12: ${{ needs.resolve-sources.outputs.susfs_commit_android16_6_12 }}
+          SUSFS_ANDROID12_5_10_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android12_5_10_bakasu }}
+          SUSFS_ANDROID13_5_10_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_10_bakasu }}
+          SUSFS_ANDROID13_5_15_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_15_bakasu }}
+          SUSFS_ANDROID14_5_15_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android14_5_15_bakasu }}
+          SUSFS_ANDROID14_6_1_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android14_6_1_bakasu }}
+          SUSFS_ANDROID15_6_6_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android15_6_6_bakasu }}
+          SUSFS_ANDROID16_6_12_BAKASU: ${{ needs.resolve-sources.outputs.susfs_commit_android16_6_12_bakasu }}
+          SUSFS_ANDROID12_5_10_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android12_5_10_sukisu_ultra }}
+          SUSFS_ANDROID13_5_10_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_10_sukisu_ultra }}
+          SUSFS_ANDROID13_5_15_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android13_5_15_sukisu_ultra }}
+          SUSFS_ANDROID14_5_15_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android14_5_15_sukisu_ultra }}
+          SUSFS_ANDROID14_6_1_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android14_6_1_sukisu_ultra }}
+          SUSFS_ANDROID15_6_6_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android15_6_6_sukisu_ultra }}
+          SUSFS_ANDROID16_6_12_SUKISU_ULTRA: ${{ needs.resolve-sources.outputs.susfs_commit_android16_6_12_sukisu_ultra }}
+      - name: Upload release notes preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes-preview
+          path: release_body.md
+          retention-days: 7
+          if-no-files-found: warn

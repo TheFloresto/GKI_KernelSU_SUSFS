@@ -1,0 +1,41 @@
+name: 'Extract the built .config'
+description: 'Extract the built .config (composite, keeps the workflow to one entry)'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Extract the built .config
+      shell: bash
+      # No working-directory here on purpose: this step runs with `if: always()`,
+      # so on a job that died before "Download Kernel Repository" the kernel/
+      # tree does not exist and a hardcoded cwd makes the runner fail to spawn
+      # bash at all ("working directory .../kernel. No such file or directory").
+      run: |
+        set -euo pipefail
+        cd "${{ github.workspace }}"
+        if [ ! -d kernel ]; then
+          echo "::warning title=.config::no kernel tree in this job - nothing to extract"
+          exit 0
+        fi
+        cd kernel
+        # Kleaf writes it under the kernel_config rule output; build.sh writes it
+        # into OUT_DIR. Locate it rather than hardcoding one path.
+        CONFIG_FILE=""
+        for candidate in \
+          bazel-bin/common/kernel_aarch64_config/out_dir/.config \
+          /home/runner/out/.config; do
+          if [ -f "$candidate" ]; then CONFIG_FILE="$candidate"; break; fi
+        done
+        if [ -z "$CONFIG_FILE" ]; then
+          CONFIG_FILE="$(find bazel-bin/common /home/runner/out -maxdepth 4 -name .config -type f 2>/dev/null | head -n1 || true)"
+        fi
+        if [ -z "${CONFIG_FILE:-}" ]; then
+          echo "::warning title=.config::no .config in the build output - nothing to report"
+          exit 0
+        fi
+        cp "$CONFIG_FILE" "${{ github.workspace }}/built.config"
+        echo "built.config <- $CONFIG_FILE ($(grep -c '^CONFIG_' "$CONFIG_FILE") entries)"
+        # No step summary: the path and entry count are echoed above, and the whole
+        # .config is dumped below into the job log.
+        echo "=== built .config (all $(grep -c '^CONFIG_' "$CONFIG_FILE") entries) ==="
+        cat "$CONFIG_FILE"
