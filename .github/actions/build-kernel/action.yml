@@ -42,69 +42,6 @@ runs:
 
         "$GREENFORCE_CLANG_BIN/clang" --version | head -n 1
 
-    - name: Apply kernel compatibility fixes
-      shell: bash
-      working-directory: ${{ github.workspace }}/kernel
-      env:
-        KERNEL_VERSION: ${{ inputs.version }}
-      run: |
-        set -euo pipefail
-        python3 - <<'PY'
-        from pathlib import Path
-        import sys
-
-        common = Path("common")
-        if not (common / "Makefile").is_file():
-            raise SystemExit("::error::kernel/common was not found")
-
-        # Newer host libc headers expose strstr() as returning const char *.
-        # Keep libbpf's pointer declaration const-correct.
-        libbpf = common / "tools/lib/bpf/libbpf.c"
-        if libbpf.is_file():
-            source = libbpf.read_text()
-            old = "char *res = strstr(sym_name, \".llvm.\");"
-            new = "const char *res = strstr(sym_name, \".llvm.\");"
-            if old in source:
-                libbpf.write_text(source.replace(old, new, 1))
-                print("Applied libbpf strstr const-correctness fix.")
-            elif new in source:
-                print("libbpf const-correctness fix already present.")
-            else:
-                print("libbpf declaration did not match; no change needed.")
-
-        # LLVM may lower the CIFS wide-string loop to wcslen(). Older 5.15
-        # trees do not provide that symbol, so add the upstream-compatible
-        # implementation only when it is absent.
-        if "5.15" in __import__("os").environ.get("KERNEL_VERSION", ""):
-            string_c = common / "lib/string.c"
-            if not string_c.is_file():
-                raise SystemExit("::error::common/lib/string.c was not found")
-            source = string_c.read_text()
-            if "size_t wcslen(const wchar_t *s)" not in source:
-                marker = "EXPORT_SYMBOL(strnlen);\n#endif"
-                if marker not in source:
-                    raise SystemExit("::error::Could not find strnlen export insertion point in common/lib/string.c")
-                if "#include <linux/nls.h>" not in source:
-                    source = "#include <linux/nls.h>\n" + source
-                implementation = """
-
-        size_t wcslen(const wchar_t *s)
-        {
-            const wchar_t *sc;
-
-            for (sc = s; *sc != '\\0'; ++sc)
-                /* nothing */;
-            return sc - s;
-        }
-        EXPORT_SYMBOL(wcslen);
-        """
-                source = source.replace(marker, marker + implementation, 1)
-                string_c.write_text(source)
-                print("Added wcslen() compatibility implementation for 5.15.")
-            else:
-                print("wcslen() already exists; no change needed.")
-        PY
-
     - name: Build GKI kernel with GreenForce LLVM
       shell: bash
       working-directory: ${{ github.workspace }}/kernel
@@ -148,7 +85,7 @@ runs:
           AR="$AR" NM="$NM"
           OBJCOPY="$OBJCOPY" OBJDUMP="$OBJDUMP" STRIP="$STRIP"
           CC="$CC" HOSTCC="$HOSTCC"
-          KCFLAGS="-Wno-error -pipe -fno-stack-protector -Wno-strict-prototypes -Wno-deprecated-non-prototype -Wno-default-const-init-field-unsafe -Wno-default-const-init-var-unsafe -Wno-unsequenced-volatile"
+          KCFLAGS="-Wno-default-const-init-field-unsafe -Wno-default-const-init-var-unsafe -Wno-unsequenced-volatile"
           O="$OUT"
         )
 
@@ -201,7 +138,7 @@ runs:
 
         # Verify optimization configuration.
         grep -qx 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y' "$CONFIG"
-
+        
         # Verify ThinLTO configuration.
         grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$CONFIG"
         grep -qx '# CONFIG_LTO_CLANG_FULL is not set' "$CONFIG"
